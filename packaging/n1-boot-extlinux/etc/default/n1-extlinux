@@ -1,0 +1,17 @@
+# Configuration for /usr/sbin/update-n1-extlinux (Phicomm N1 extlinux generator)
+
+# Menu timeout in tenths of a second (20 = 2.0s)
+TIMEOUT=20
+
+# Relative DTB path inside /usr/lib/linux-image-<ver>/ and /boot/dtb/
+DTB_RELPATH="amlogic/meson-gxl-s905d-phicomm-n1.dtb"
+
+# Maximum number of kernel entries to keep in /boot/extlinux/extlinux.conf
+# Entry 1 is DEFAULT (newest); Entry 2 is automatic N-1 fallback.
+MAX_ENTRIES=2
+
+# Minimum free space (MiB) required on /boot before copying a new DTB
+MIN_BOOT_FREE_MB=16
+
+# Kernel command line passed to APPEND
+APPEND_ARGS="root=LABEL=ROOTFS rootflags=data=writeback rw console=ttyAML0,115200n8 console=tty0 no_console_suspend consoleblank=0 fsck.fix=yes fsck.repair=yes net.ifnames=0 random.trust_cpu=on nokaslr mitigations=off random.trust_bootloader=on usb-storage.quirks=152d:0576:u,174c:2362:u"

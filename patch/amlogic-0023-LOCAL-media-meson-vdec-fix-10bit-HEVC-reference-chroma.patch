@@ -1,0 +1,46 @@
+From: Phicomm N1 Maintainer <starx@localhost>
+Subject: [PATCH] media: meson: vdec: fix wrong chroma with compressed HEVC references
+
+On GXL (S905D) the motion compensation reference cache returned wrong chroma
+for some blocks of 10-bit HEVC, seen as green patches that spread through the
+following P/B frames. Set the two bits the Amlogic driver calls
+"workaround_enable": bit 7 of HEVC_SAO_CTRL5 when writing compressed references
+and bit 0 of HEVCD_MPP_DECOMP_CTL1 when reading them.
+
+Frames with wrong chroma in a 1920x802 Main 10 sample, against software
+decoding (1069 frames sampled): 232 before, 0 after, with the cache enabled.
+
+---
+ drivers/staging/media/meson/vdec/codec_hevc.c | 12
+ 1 file changed
+
+--- a/drivers/staging/media/meson/vdec/codec_hevc.c
++++ b/drivers/staging/media/meson/vdec/codec_hevc.c
+@@ -786,6 +786,10 @@
+ 
+ 	if (codec_hevc_use_fbc(sess->pixfmt_cap, hevc->is_10bit)) {
+ 		val = amvdec_read_dos(core, HEVC_SAO_CTRL5) & ~0xff0000;
++		/* Write side of the compressed reference workaround */
++		if (!codec_hevc_use_mmu(core->platform->revision,
++					sess->pixfmt_cap, hevc->is_10bit))
++			val |= BIT(7);
+ 		amvdec_write_dos(core, HEVC_SAO_CTRL5, val);
+ 		amvdec_write_dos(core, HEVC_CM_BODY_START_ADDR, buf_y_paddr);
+ 	}
+@@ -1407,6 +1411,14 @@
+ 	}
+ 
+ 	codec_hevc_setup_decode_head(sess, hevc->is_10bit);
++	/*
++	 * Read side of the compressed reference workaround. Without both bits
++	 * the reference cache returns wrong chroma, seen as green patches.
++	 */
++	if (codec_hevc_use_fbc(sess->pixfmt_cap, hevc->is_10bit) &&
++	    !codec_hevc_use_mmu(sess->core->platform->revision,
++				sess->pixfmt_cap, hevc->is_10bit))
++		amvdec_write_dos(sess->core, HEVCD_MPP_DECOMP_CTL1, BIT(0));
+ 	codec_hevc_process_segment_header(sess);
+ 	if (codec_hevc_process_segment(sess))
+ 		amvdec_abort(sess);
+-- 
+2.43.0

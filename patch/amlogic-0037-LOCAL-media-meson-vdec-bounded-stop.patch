@@ -1,0 +1,53 @@
+From: Phicomm N1 Maintainer <starx@localhost>
+Subject: [PATCH] media: meson: vdec: do not wait forever for the decoder to stop
+
+Stopping waited without limit, with the session lock held, for 50 ms without an
+interrupt. Give up after 5 seconds and stop the hardware. Also keep the queue work
+away from the registers if the decoder could not be powered on.
+
+---
+
+--- a/drivers/staging/media/meson/vdec/vdec.c
++++ b/drivers/staging/media/meson/vdec/vdec.c
+@@ -125,12 +125,25 @@
+ 	return ret;
+ }
+ 
++/* Longest time it may take to decode everything that was queued */
++#define VDEC_INACTIVE_TIMEOUT_MS	5000
++
+ static void vdec_wait_inactive(struct amvdec_session *sess)
+ {
++	u64 timeout = get_jiffies_64() +
++		      msecs_to_jiffies(VDEC_INACTIVE_TIMEOUT_MS);
++
+ 	/* We consider 50ms with no IRQ to be inactive. */
+ 	while (time_is_after_jiffies64(sess->last_irq_jiffies +
+-				       msecs_to_jiffies(50)))
++				       msecs_to_jiffies(50))) {
++		/* Never wait forever with the session lock held */
++		if (time_is_before_jiffies64(timeout)) {
++			dev_warn(sess->core->dev,
++				 "Decoder still active, stopping it\n");
++			break;
++		}
+ 		msleep(25);
++	}
+ }
+ 
+ static void vdec_poweroff(struct amvdec_session *sess)
+@@ -356,8 +369,11 @@
+ 	v4l2_ctrl_s_ctrl(sess->ctrl_min_buf_capture, 1);
+ 
+ 	ret = vdec_poweron(sess);
+-	if (ret)
++	if (ret) {
++		/* Keep the queue work away from the unclocked hardware */
++		sess->should_stop = 1;
+ 		goto vififo_free;
++	}
+ 
+ 	sess->sequence_cap = 0;
+ 	sess->sequence_out = 0;
+-- 
+2.43.0

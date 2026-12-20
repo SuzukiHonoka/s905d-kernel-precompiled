@@ -1,0 +1,249 @@
+From: Phicomm N1 Maintainer <starx@localhost>
+Subject: [PATCH] media: meson: vdec: set up all buffers when decoding restarts
+
+After a seek, decoding can restart while buffers are queued in any order or are
+still held by userspace.
+
+HEVC and VP9 filled their address tables in queue order and only with queued
+buffers, but look references up by buffer index. Set up all buffers by index.
+
+H.264 maps firmware to vb2 indices, but passed the vb2 index back to the firmware
+when recycling a buffer. After a few seeks the wrong buffers were recycled and
+decoding stalled. Translate the index, tell the firmware only about the buffers
+it was given, and never recycle a buffer that it already owns.
+
+---
+
+--- a/drivers/staging/media/meson/vdec/codec_h264.c
++++ b/drivers/staging/media/meson/vdec/codec_h264.c
+@@ -293,7 +293,7 @@
+ 			    (u32[]){ 24, 0 });
+ 
+ 	dev_dbg(core->dev, "max_refs = %u; actual_dpb_size = %u\n",
+-		h264->max_refs, sess->num_dst_bufs);
++		h264->max_refs, sess->num_fw_bufs);
+ 
+ 	/* Align to a multiple of 4 macroblocks */
+ 	mb_width = ALIGN(h264->mb_width, 4);
+@@ -314,7 +314,7 @@
+ 	amvdec_write_dos(core, AV_SCRATCH_4, h264->ref_paddr + h264->ref_size);
+ 
+ 	amvdec_write_dos(core, AV_SCRATCH_0, (h264->max_refs << 24) |
+-					     (sess->num_dst_bufs << 16) |
++					     (sess->num_fw_bufs << 16) |
+ 					     ((h264->max_refs - 1) << 8));
+ }
+ 
+--- a/drivers/staging/media/meson/vdec/codec_hevc_common.c
++++ b/drivers/staging/media/meson/vdec/codec_hevc_common.c
+@@ -64,13 +64,24 @@
+ }
+ EXPORT_SYMBOL_GPL(codec_hevc_setup_decode_head);
+ 
++/*
++ * After a seek, decoding can restart while userspace still holds some CAPTURE
++ * buffers. These are queued and used later, so always set up all of them and
++ * not only the ones that are queued right now.
++ */
++static struct vb2_queue *codec_hevc_cap_queue(struct amvdec_session *sess)
++{
++	return v4l2_m2m_get_vq(sess->m2m_ctx,
++			       V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE);
++}
++
+ static void codec_hevc_setup_buffers_gxbb(struct amvdec_session *sess,
+ 					  struct codec_hevc_common *comm,
+ 					  int is_10bit)
+ {
+ 	struct amvdec_core *core = sess->core;
+-	struct v4l2_m2m_buffer *buf;
+-	u32 buf_num = v4l2_m2m_num_dst_bufs_ready(sess->m2m_ctx);
++	struct vb2_queue *q = codec_hevc_cap_queue(sess);
++	u32 buf_num = vb2_get_num_buffers(q);
+ 	dma_addr_t buf_y_paddr = 0;
+ 	dma_addr_t buf_uv_paddr = 0;
+ 	u32 idx = 0;
+@@ -79,8 +90,11 @@
+ 
+ 	amvdec_write_dos(core, HEVCD_MPP_ANC2AXI_TBL_CONF_ADDR, 0);
+ 
+-	v4l2_m2m_for_each_dst_buf(sess->m2m_ctx, buf) {
+-		struct vb2_buffer *vb = &buf->vb.vb2_buf;
++	for (i = 0; i < buf_num; ++i) {
++		struct vb2_buffer *vb = vb2_get_buffer(q, i);
++
++		if (!vb)
++			continue;
+ 
+ 		idx = vb->index;
+ 
+@@ -124,7 +138,7 @@
+ 					 int is_10bit)
+ {
+ 	struct amvdec_core *core = sess->core;
+-	struct v4l2_m2m_buffer *buf;
++	struct vb2_queue *q = codec_hevc_cap_queue(sess);
+ 	u32 pixfmt_cap = sess->pixfmt_cap;
+ 	const u32 revision = core->platform->revision;
+ 	int i;
+@@ -132,11 +146,15 @@
+ 	amvdec_write_dos(core, HEVCD_MPP_ANC2AXI_TBL_CONF_ADDR,
+ 			 BIT(2) | BIT(1));
+ 
+-	v4l2_m2m_for_each_dst_buf(sess->m2m_ctx, buf) {
+-		struct vb2_buffer *vb = &buf->vb.vb2_buf;
++	/* References are looked up by buffer index, so fill the table in order */
++	for (i = 0; i < vb2_get_num_buffers(q); ++i) {
++		struct vb2_buffer *vb = vb2_get_buffer(q, i);
+ 		dma_addr_t buf_y_paddr = 0;
+ 		dma_addr_t buf_uv_paddr = 0;
+-		u32 idx = vb->index;
++		u32 idx = i;
++
++		if (!vb)
++			continue;
+ 
+ 		if (codec_hevc_use_downsample(pixfmt_cap, is_10bit)) {
+ 			if (codec_hevc_use_mmu(revision, pixfmt_cap, is_10bit))
+@@ -184,10 +202,10 @@
+ 					struct codec_hevc_common *comm)
+ {
+ 	struct device *dev = sess->core->dev;
+-	struct v4l2_m2m_buffer *buf;
++	u32 idx;
+ 
+-	v4l2_m2m_for_each_dst_buf(sess->m2m_ctx, buf) {
+-		u32 idx = buf->vb.vb2_buf.index;
++	for (idx = 0; idx < vb2_get_num_buffers(codec_hevc_cap_queue(sess));
++	     ++idx) {
+ 		dma_addr_t paddr;
+ 		void *vaddr = dma_alloc_coherent(dev, MMU_COMPRESS_HEADER_SIZE,
+ 						 &paddr, GFP_KERNEL);
+@@ -242,7 +260,7 @@
+ 					struct codec_hevc_common *comm)
+ {
+ 	struct device *dev = sess->core->dev;
+-	struct v4l2_m2m_buffer *buf;
++	u32 idx;
+ 	u32 use_mmu;
+ 	u32 am21_size;
+ 	const u32 revision = sess->core->platform->revision;
+@@ -255,8 +273,8 @@
+ 	am21_size = amvdec_amfbc_size(sess->width, sess->height,
+ 				      is_10bit, use_mmu);
+ 
+-	v4l2_m2m_for_each_dst_buf(sess->m2m_ctx, buf) {
+-		u32 idx = buf->vb.vb2_buf.index;
++	for (idx = 0; idx < vb2_get_num_buffers(codec_hevc_cap_queue(sess));
++	     ++idx) {
+ 		dma_addr_t paddr;
+ 
+ 		void *vaddr = dma_alloc_coherent(dev, am21_size, &paddr,
+--- a/drivers/staging/media/meson/vdec/vdec.c
++++ b/drivers/staging/media/meson/vdec/vdec.c
+@@ -50,6 +50,18 @@
+ 	return codec_ops->can_recycle && codec_ops->recycle;
+ }
+ 
++/* Firmware index of a buffer, or -1 if it was not set up for the firmware */
++static int vdec_vb2_idx_to_fw_idx(struct amvdec_session *sess, u32 vb2_idx)
++{
++	int i;
++
++	for (i = 0; i < sess->num_fw_bufs; i++)
++		if (sess->fw_idx_to_vb2_idx[i] == vb2_idx)
++			return i;
++
++	return -1;
++}
++
+ static int vdec_recycle_thread(void *data)
+ {
+ 	struct amvdec_session *sess = data;
+@@ -60,10 +72,19 @@
+ 	while (!kthread_should_stop()) {
+ 		mutex_lock(&sess->bufs_recycle_lock);
+ 		list_for_each_entry_safe(tmp, n, &sess->bufs_recycle, list) {
+-			if (!codec_ops->can_recycle(core))
+-				break;
++			u32 vb2_idx = tmp->vb->index;
++			int fw_idx = vdec_vb2_idx_to_fw_idx(sess, vb2_idx);
++
++			/* Unknown to the firmware, or it already has it */
++			if (fw_idx >= 0 &&
++			    !test_bit(vb2_idx, &sess->fw_bufs)) {
++				if (!codec_ops->can_recycle(core))
++					break;
++
++				set_bit(vb2_idx, &sess->fw_bufs);
++				codec_ops->recycle(core, fw_idx);
++			}
+ 
+-			codec_ops->recycle(core, tmp->vb->index);
+ 			list_del(&tmp->list);
+ 			kfree(tmp);
+ 		}
+@@ -326,6 +347,8 @@
+ 	sess->keyframe_found = 0;
+ 	sess->last_offset = 0;
+ 	sess->wrap_count = 0;
++	sess->num_fw_bufs = 0;
++	sess->fw_bufs = 0;
+ 	sess->pixelaspect.numerator = 1;
+ 	sess->pixelaspect.denominator = 1;
+ 	atomic_set(&sess->esparser_queued_bufs, 0);
+--- a/drivers/staging/media/meson/vdec/vdec.h
++++ b/drivers/staging/media/meson/vdec/vdec.h
+@@ -224,6 +224,8 @@
+  * @last_offset: tracks last offset of vififo
+  * @wrap_count: number of times the vififo wrapped around
+  * @fw_idx_to_vb2_idx: firmware buffer index to vb2 buffer index
++ * @num_fw_bufs: number of buffers the firmware knows about
++ * @fw_bufs: bitmap of the vb2 buffers the firmware may write to
+  * @status: current decoding status
+  * @priv: codec private data
+  */
+@@ -279,6 +281,8 @@
+ 	u32 last_offset;
+ 	u32 wrap_count;
+ 	u32 fw_idx_to_vb2_idx[32];
++	u32 num_fw_bufs;
++	unsigned long fw_bufs;
+ 
+ 	enum amvdec_status status;
+ 	void *priv;
+--- a/drivers/staging/media/meson/vdec/vdec_helpers.c
++++ b/drivers/staging/media/meson/vdec/vdec_helpers.c
+@@ -229,8 +229,10 @@
+ 		}
+ 
+ 		sess->fw_idx_to_vb2_idx[i++] = buf->vb.vb2_buf.index;
++		set_bit(buf->vb.vb2_buf.index, &sess->fw_bufs);
+ 	}
+ 
++	sess->num_fw_bufs = i;
+ 	return 0;
+ }
+ EXPORT_SYMBOL_GPL(amvdec_set_canvases);
+@@ -442,7 +444,8 @@
+ 	struct vb2_v4l2_buffer *vbuf;
+ 	struct device *dev = sess->core->dev_dec;
+ 
+-	vbuf = v4l2_m2m_dst_buf_remove_by_idx(sess->m2m_ctx,
++	vbuf = buf_idx >= sess->num_fw_bufs ? NULL :
++	       v4l2_m2m_dst_buf_remove_by_idx(sess->m2m_ctx,
+ 					      sess->fw_idx_to_vb2_idx[buf_idx]);
+ 
+ 	if (!vbuf) {
+@@ -452,6 +455,9 @@
+ 		return;
+ 	}
+ 
++	/* Not the firmware's anymore until it is recycled */
++	clear_bit(vbuf->vb2_buf.index, &sess->fw_bufs);
++
+ 	if (offset != -1)
+ 		amvdec_dst_buf_done_offset(sess, vbuf, offset, field, true);
+ 	else
+-- 
+2.43.0

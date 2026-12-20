@@ -1,0 +1,125 @@
+From: Phicomm N1 Maintainer <starx@localhost>
+Subject: [PATCH] media: meson: vdec: signal a source change while CAPTURE waits for buffers
+
+A player keeps the last picture on the screen until there is a new one, while
+CAPTURE waits until all buffers have been returned, so decoding never continued
+after a seek. This used to work only because the stale stop state returned an
+empty last buffer, and it failed if that came before the source change event.
+
+Return an empty last buffer once the headers are known and the event is queued.
+Userspace then handles the event and sets up its buffers again.
+
+---
+
+--- a/drivers/staging/media/meson/vdec/esparser.c
++++ b/drivers/staging/media/meson/vdec/esparser.c
+@@ -440,6 +440,40 @@
+ 	return 0;
+ }
+ 
++/*
++ * After a seek, CAPTURE does not start before userspace has returned all its
++ * buffers, but a player keeps the last picture on the screen until there is a
++ * new one. Return an empty last buffer, so that it handles the source change
++ * event and sets up its buffers again. Called with the queue lock held.
++ */
++static void esparser_signal_src_change(struct amvdec_session *sess)
++{
++	struct vb2_queue *vq = v4l2_m2m_get_vq(sess->m2m_ctx,
++					V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE);
++	struct vb2_buffer *vb;
++	unsigned int i;
++
++	if (!sess->signal_src_change)
++		return;
++
++	sess->signal_src_change = 0;
++	if (sess->status != STATUS_NEEDS_RESUME || !vb2_is_streaming(vq) ||
++	    vb2_start_streaming_called(vq) || list_empty(&vq->queued_list))
++		return;
++
++	vb = list_first_entry(&vq->queued_list, struct vb2_buffer, queued_entry);
++	if (vb->state != VB2_BUF_STATE_QUEUED)
++		return;
++
++	for (i = 0; i < vb->num_planes; i++)
++		vb2_set_plane_payload(vb, i, 0);
++
++	/* Not given to the driver yet, same as v4l2_m2m_force_last_buf_done() */
++	vb->state = VB2_BUF_STATE_ACTIVE;
++	atomic_inc(&vq->owned_by_drv_count);
++	v4l2_m2m_last_buffer_done(sess->m2m_ctx, to_vb2_v4l2_buffer(vb));
++}
++
+ void esparser_queue_all_src(struct work_struct *work)
+ {
+ 	struct v4l2_m2m_buffer *buf, *n;
+@@ -447,6 +481,7 @@
+ 		container_of(work, struct amvdec_session, esparser_queue_work);
+ 
+ 	mutex_lock(&sess->lock);
++	esparser_signal_src_change(sess);
+ 	v4l2_m2m_for_each_src_buf_safe(sess->m2m_ctx, buf, n) {
+ 		if (sess->should_stop)
+ 			break;
+--- a/drivers/staging/media/meson/vdec/vdec.c
++++ b/drivers/staging/media/meson/vdec/vdec.c
+@@ -360,6 +360,7 @@
+ 	sess->keyframe_found = 0;
+ 	sess->last_offset = 0;
+ 	sess->wrap_count = 0;
++	sess->signal_src_change = 0;
+ 	sess->headers_queued = 0;
+ 	sess->num_fw_bufs = 0;
+ 	sess->fw_bufs = 0;
+--- a/drivers/staging/media/meson/vdec/vdec.h
++++ b/drivers/staging/media/meson/vdec/vdec.h
+@@ -224,6 +224,7 @@
+  * @last_offset: tracks last offset of vififo
+  * @wrap_count: number of times the vififo wrapped around
+  * @fw_idx_to_vb2_idx: firmware buffer index to vb2 buffer index
++ * @signal_src_change: CAPTURE still waits for buffers at a source change
+  * @headers_queued: whether the first HEVC headers were sent to the decoder
+  * @num_fw_bufs: number of buffers the firmware knows about
+  * @fw_bufs: bitmap of the vb2 buffers the firmware may write to
+@@ -282,6 +283,7 @@
+ 	u32 last_offset;
+ 	u32 wrap_count;
+ 	u32 fw_idx_to_vb2_idx[32];
++	unsigned int signal_src_change;
+ 	unsigned int headers_queued;
+ 	u32 num_fw_bufs;
+ 	unsigned long fw_bufs;
+--- a/drivers/staging/media/meson/vdec/vdec_helpers.c
++++ b/drivers/staging/media/meson/vdec/vdec_helpers.c
+@@ -509,6 +509,7 @@
+ 	static const struct v4l2_event ev = {
+ 		.type = V4L2_EVENT_SOURCE_CHANGE,
+ 		.u.src_change.changes = V4L2_EVENT_SRC_CH_RESOLUTION };
++	bool src_change_last = false;
+ 	bool bufs_fit = sess->width == width && sess->height == height &&
+ 			dpb_size <= sess->num_dst_bufs;
+ 
+@@ -530,6 +531,7 @@
+ 		 */
+ 		sess->changed_format = bufs_fit;
+ 		sess->status = STATUS_NEEDS_RESUME;
++		src_change_last = true;
+ 	}
+ 
+ 	sess->width = width;
+@@ -538,6 +540,12 @@
+ 	dev_dbg(sess->core->dev, "Res. changed (%ux%u), DPB %u, bitdepth %u\n",
+ 		width, height, dpb_size, bitdepth);
+ 	v4l2_event_queue_fh(&sess->fh, &ev);
++
++	/* Only after the event, so that userspace finds it */
++	if (src_change_last) {
++		sess->signal_src_change = 1;
++		schedule_work(&sess->esparser_queue_work);
++	}
+ }
+ EXPORT_SYMBOL_GPL(amvdec_src_change);
+ 
+-- 
+2.43.0

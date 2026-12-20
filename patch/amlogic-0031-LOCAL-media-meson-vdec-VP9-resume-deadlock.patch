@@ -1,0 +1,32 @@
+From: Phicomm N1 Maintainer <starx@localhost>
+Subject: [PATCH] media: meson: vdec: fix VP9 deadlock after a restart
+
+The VP9 interrupt thread held vp9->lock while calling amvdec_src_change(). When
+the capture queue is already configured, which is the case after a seek, that
+calls codec_vp9_resume(), which takes the same lock. The thread then waited for
+itself forever and the player hung. Release the lock around the call, and do not
+discard the frame when decoding was resumed right away.
+
+---
+
+--- a/drivers/staging/media/meson/vdec/codec_vp9.c
++++ b/drivers/staging/media/meson/vdec/codec_vp9.c
+@@ -2132,8 +2132,16 @@
+ 
+ 	codec_vp9_fetch_rpm(sess);
+ 	if (codec_vp9_process_rpm(vp9)) {
++		/*
++		 * If the capture queue already fits, this resumes right away:
++		 * codec_vp9_resume() takes the lock and starts this frame.
++		 */
++		mutex_unlock(&vp9->lock);
+ 		amvdec_src_change(sess, vp9->width, vp9->height, 16,
+ 				  vp9->is_10bit ? 10 : 8);
++		mutex_lock(&vp9->lock);
++		if (sess->status != STATUS_NEEDS_RESUME)
++			goto unlock;
+ 
+ 		/* No frame is actually processed */
+ 		vp9->cur_frame = NULL;
+-- 
+2.43.0

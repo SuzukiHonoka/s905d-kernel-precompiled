@@ -1,0 +1,124 @@
+From: Phicomm N1 Maintainer <starx@localhost>
+Subject: [PATCH] media: meson: vdec: fix use after free when draining and stopping
+
+A drain freed all HEVC pictures without the codec lock while the interrupt thread
+could still walk the list:
+
+  Unable to handle kernel paging request at virtual address dead000000000120
+  pc : codec_hevc_process_segment+0xc60/0x12d8 [meson_vdec]
+
+Stopping did not wait for the interrupt thread either before it freed the codec
+state and the timestamps and switched off the clocks. Take the lock for a drain,
+disable the interrupt while a session is torn down, and ignore an interrupt that
+is replayed without a session.
+
+---
+
+--- a/drivers/staging/media/meson/vdec/codec_hevc.c
++++ b/drivers/staging/media/meson/vdec/codec_hevc.c
+@@ -698,6 +698,16 @@
+ 	hevc->col_frame = NULL;
+ }
+ 
++/* The decoder can still be running, so keep its interrupt thread out */
++static void codec_hevc_drain(struct amvdec_session *sess)
++{
++	struct codec_hevc *hevc = sess->priv;
++
++	mutex_lock(&hevc->lock);
++	codec_hevc_flush_output(sess);
++	mutex_unlock(&hevc->lock);
++}
++
+ static int codec_hevc_stop(struct amvdec_session *sess)
+ {
+ 	struct codec_hevc *hevc = sess->priv;
+@@ -1565,6 +1575,6 @@
+ 	.isr = codec_hevc_isr,
+ 	.threaded_isr = codec_hevc_threaded_isr,
+ 	.num_pending_bufs = codec_hevc_num_pending_bufs,
+-	.drain = codec_hevc_flush_output,
++	.drain = codec_hevc_drain,
+ 	.resume = codec_hevc_resume,
+ };
+--- a/drivers/staging/media/meson/vdec/vdec.c
++++ b/drivers/staging/media/meson/vdec/vdec.c
+@@ -153,6 +153,14 @@
+ 
+ 	sess->should_stop = 1;
+ 	vdec_wait_inactive(sess);
++
++	/*
++	 * Also waits for a running interrupt thread. It must not use the
++	 * pictures, timestamps and registers that go away now. The caller
++	 * enables the interrupt again.
++	 */
++	disable_irq(sess->core->irq);
++
+ 	if (codec_ops->drain)
+ 		codec_ops->drain(sess);
+ 
+@@ -417,11 +425,14 @@
+ static void vdec_reset_timestamps(struct amvdec_session *sess)
+ {
+ 	struct amvdec_timestamp *tmp, *n;
++	unsigned long flags;
+ 
++	spin_lock_irqsave(&sess->ts_spinlock, flags);
+ 	list_for_each_entry_safe(tmp, n, &sess->timestamps, list) {
+ 		list_del(&tmp->list);
+ 		kfree(tmp);
+ 	}
++	spin_unlock_irqrestore(&sess->ts_spinlock, flags);
+ }
+ 
+ static void vdec_reset_bufs_recycle(struct amvdec_session *sess)
+@@ -458,6 +469,7 @@
+ 		sess->priv = NULL;
+ 		core->cur_sess = NULL;
+ 		sess->status = STATUS_STOPPED;
++		enable_irq(core->irq);
+ 	}
+ 
+ 	if (q->type == V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE) {
+@@ -1002,6 +1014,10 @@
+ 	struct amvdec_core *core = data;
+ 	struct amvdec_session *sess = core->cur_sess;
+ 
++	/* Can be replayed after the session was stopped */
++	if (!sess)
++		return IRQ_HANDLED;
++
+ 	sess->last_irq_jiffies = get_jiffies_64();
+ 
+ 	return sess->fmt_out->codec_ops->isr(sess);
+@@ -1012,6 +1028,9 @@
+ 	struct amvdec_core *core = data;
+ 	struct amvdec_session *sess = core->cur_sess;
+ 
++	if (!sess)
++		return IRQ_HANDLED;
++
+ 	return sess->fmt_out->codec_ops->threaded_isr(sess);
+ }
+ 
+@@ -1097,6 +1116,7 @@
+ 	irq = platform_get_irq_byname(pdev, "vdec");
+ 	if (irq < 0)
+ 		return irq;
++	core->irq = irq;
+ 
+ 	ret = devm_request_threaded_irq(core->dev, irq, vdec_isr,
+ 					vdec_threaded_isr, IRQF_ONESHOT,
+--- a/drivers/staging/media/meson/vdec/vdec.h
++++ b/drivers/staging/media/meson/vdec/vdec.h
+@@ -90,6 +90,7 @@
+ 	struct v4l2_device v4l2_dev;
+ 
+ 	struct amvdec_session *cur_sess;
++	int irq;
+ 	struct mutex lock;
+ };
+ 
+-- 
+2.43.0

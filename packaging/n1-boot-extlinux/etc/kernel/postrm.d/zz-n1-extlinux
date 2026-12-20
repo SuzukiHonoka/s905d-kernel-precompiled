@@ -1,0 +1,21 @@
+#!/bin/sh
+set -e
+
+version="$1"
+DTB_RELPATH="amlogic/meson-gxl-s905d-phicomm-n1.dtb"
+if [ -r /etc/default/n1-extlinux ]; then
+    # shellcheck source=/dev/null
+    . /etc/default/n1-extlinux
+fi
+
+if [ -n "$version" ]; then
+    dtb_dir_rel="$(dirname "$DTB_RELPATH")"
+    dtb_stem="$(basename "$DTB_RELPATH" .dtb)"
+    rm -f "/boot/dtb/${dtb_dir_rel}/${dtb_stem}-${version}.dtb"
+fi
+
+if [ -x /usr/sbin/update-n1-extlinux ]; then
+    /usr/sbin/update-n1-extlinux || true
+fi
+
+exit 0

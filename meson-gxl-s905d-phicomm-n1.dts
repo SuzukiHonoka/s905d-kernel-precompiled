@@ -11,6 +11,18 @@
 	compatible = "phicomm,n1", "amlogic,s905d", "amlogic,meson-gxl";
 	model = "Phicomm N1";
 
+	reserved-memory {
+		/*
+		 * Override meson-gx.dtsi default 256 MiB CMA to 768 MiB (reusable).
+		 * Required by meson-vdec for 4K HEVC 10-bit hardware decode (NV12M
+		 * output + AMFBC reference buffers ~29 MiB/slot) while remaining
+		 * reusable as normal RAM for Ubuntu Server/containers when idle.
+		 */
+		linux,cma {
+			size = <0x0 0x30000000>;
+		};
+	};
+
 	cvbs-connector {
 		status = "disabled";
 	};
@@ -80,6 +92,10 @@
 
 &usb {
 	dr_mode = "host";
+};
+
+&sdio {
+	compatible = "brcm,bcm4329-fmac";
 };
 
 &sd_emmc_b {

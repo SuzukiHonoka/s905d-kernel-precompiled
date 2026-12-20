@@ -1,0 +1,8 @@
+#!/bin/sh
+set -e
+
+if [ -x /usr/sbin/update-n1-extlinux ]; then
+    /usr/sbin/update-n1-extlinux
+fi
+
+exit 0

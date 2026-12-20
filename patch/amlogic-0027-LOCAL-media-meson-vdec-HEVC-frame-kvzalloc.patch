@@ -1,0 +1,50 @@
+From: Phicomm N1 Maintainer <starx@localhost>
+Subject: [PATCH] media: meson: vdec: do not need contiguous memory per HEVC frame
+
+struct hevc_frame is about 100 KiB and one is allocated for every decoded
+frame. With fragmented memory the order-5 kzalloc() fails, the session is
+aborted and the picture freezes while audio continues. Use kvzalloc(). Also free
+the frame when no capture buffer is available.
+
+---
+ drivers/staging/media/meson/vdec/codec_hevc.c | 1 file changed
+
+--- a/drivers/staging/media/meson/vdec/codec_hevc.c
++++ b/drivers/staging/media/meson/vdec/codec_hevc.c
+@@ -512,7 +512,7 @@
+ 			continue;
+ 
+ 		list_del(&tmp->list);
+-		kfree(tmp);
++		kvfree(tmp);
+ 	}
+ }
+ 
+@@ -675,7 +675,7 @@
+ 
+ 	list_for_each_entry_safe(tmp, n, &hevc->ref_frames_list, list) {
+ 		list_del(&tmp->list);
+-		kfree(tmp);
++		kvfree(tmp);
+ 	}
+ }
+ 
+@@ -769,13 +769,15 @@
+ 	struct vb2_v4l2_buffer *vbuf;
+ 	union rpm_param *params = &hevc->rpm_param;
+ 
+-	new_frame = kzalloc(sizeof(*new_frame), GFP_KERNEL);
++	/* About 100 KiB: must not depend on contiguous memory */
++	new_frame = kvzalloc(sizeof(*new_frame), GFP_KERNEL);
+ 	if (!new_frame)
+ 		return NULL;
+ 
+ 	vbuf = codec_hevc_get_dst_buf(sess);
+ 	if (!vbuf) {
+ 		dev_err(sess->core->dev, "No dst buffer available\n");
++		kvfree(new_frame);
+ 		return NULL;
+ 	}
+ 
+-- 
+2.43.0

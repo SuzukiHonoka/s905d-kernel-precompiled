@@ -1,0 +1,35 @@
+From: Phicomm N1 Maintainer <starx@localhost>
+Subject: [PATCH] media: meson: vdec: allow for write pointer granularity in timestamps
+
+The recorded start of a packet can be 256 bytes too late, so that a picture was
+matched to the previous packet's timestamp or to none (14 of 364 pictures in a
+4K H.264 sample). Allow 512 bytes of slack; packets are at least 4 KiB apart.
+
+---
+
+--- a/drivers/staging/media/meson/vdec/vdec_helpers.c
++++ b/drivers/staging/media/meson/vdec/vdec_helpers.c
+@@ -364,6 +364,12 @@
+ 
+ /* More than the 16 pictures H.264 and HEVC can reorder */
+ #define MAX_OLDER_TIMESTAMPS	32
++/*
++ * The parser write pointer moves in steps of 256 bytes, so a recorded offset
++ * can lie slightly after the start of its packet. Packets are at least 4 KiB
++ * apart.
++ */
++#define TIMESTAMP_OFFSET_SLACK	512
+ 
+ void amvdec_dst_buf_done_offset(struct amvdec_session *sess,
+ 				struct vb2_v4l2_buffer *vbuf,
+@@ -382,7 +388,7 @@
+ 
+ 	/* Look for our vififo offset to get the corresponding timestamp. */
+ 	list_for_each_entry_safe(tmp, n, &sess->timestamps, list) {
+-		if (tmp->offset > offset) {
++		if (tmp->offset > offset + TIMESTAMP_OFFSET_SLACK) {
+ 			/*
+ 			 * Delete any record that remained unused for 32 match
+ 			 * checks
+-- 
+2.43.0

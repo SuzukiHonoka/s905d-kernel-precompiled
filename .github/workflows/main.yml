@@ -1,20 +1,23 @@
 name: S905D KERNEL CI
 on:
+  workflow_dispatch:
   release:
     types: [published]
   push:
     branches:
-      - 6.x
+      - "6.18"
+      - "6.x"
     paths:
       - ".config"
       - ".github/workflows/main.yml"
       - "patch/**"
+      - "packaging/**"
       - "*.sh"
       - "*.dts"
   watch:
     types: [started]
 env:
-  KVER: 6.12.65
+  KVER: 6.18.68
   ARCH: arm64
   CROSS_COMPILE: aarch64-none-linux-gnu-
   LOCALVERSION: -aml-s905d-starx-action
@@ -33,13 +36,14 @@ jobs:
 
       - name: Checkout
         uses: actions/checkout@v6.0.1
-        
+
       - name: Make scripts executable
         run: |
           chmod +x setup_aarch64_toolchain.sh
           chmod +x setup_new_kernel.sh
           chmod +x install_kernel.sh
           chmod +x transfer.sh
+          chmod +x packaging/build_extlinux_deb.sh
 
       - name: Host info
         run: |
@@ -62,105 +66,98 @@ jobs:
           sudo apt-mark hold firefox
           sudo apt-get update
           sudo apt-get upgrade -y
-          sudo apt-get install -y libssl-dev:arm64 debhelper-compat gcc-aarch64-linux-gnu git fakeroot build-essential ncurses-dev xz-utils libssl-dev bc flex libelf-dev bison libncurses-dev autoconf dkms libudev-dev libpci-dev libiberty-dev u-boot-tools lzop
+          sudo apt-get install -y libssl-dev:arm64 libdw-dev gawk debhelper-compat gcc-aarch64-linux-gnu git fakeroot build-essential ncurses-dev xz-utils libssl-dev bc flex libelf-dev bison libncurses-dev autoconf dkms libudev-dev libpci-dev libiberty-dev u-boot-tools lzop zip
 
       - name: Install cross compile toolchain
         run: ./setup_aarch64_toolchain.sh
-        
+
       - name: Download and uncompress kernel
         run: ./setup_new_kernel.sh $KVER $BUILD_DIR
 
       - name: Verify toolchain installation
         run: |
           echo "=== Toolchain Verification ==="
-          which aarch64-none-linux-gnu-gcc || echo "ERROR: Toolchain not found in PATH"
-          aarch64-none-linux-gnu-gcc --version || echo "ERROR: Cannot execute gcc"
+          which aarch64-none-linux-gnu-gcc || (echo "ERROR: Toolchain not found in PATH" && exit 1)
+          aarch64-none-linux-gnu-gcc --version
           echo "PATH=$PATH"
           echo "CROSS_COMPILE=$CROSS_COMPILE"
           echo "CC=$CC"
-          
-      - name: Apply patches
+
+      - name: Apply patches and N1 DTS
         run: |
-          cd $BUILD_STAGING_DIR
-          for p in ../../patch/*; do 
+          set -euo pipefail
+          cd "$BUILD_STAGING_DIR"
+          for p in ../../patch/*.patch; do
             echo "Applying patch: $p"
-            if ! patch --ignore-whitespace -t -p1 -N < "$p"; then
-              echo "WARNING: Patch $p failed or already applied"
-            fi
+            patch --ignore-whitespace -t -p1 -N < "$p"
           done
-          cp -v ../../meson-gxl-s905d-phicomm-n1.dts arch/arm64/boot/dts/amlogic/meson-gxl-s905d-phicomm-n1.dts 
-      - name: Build Kernel
+          cp -v ../../meson-gxl-s905d-phicomm-n1.dts arch/arm64/boot/dts/amlogic/meson-gxl-s905d-phicomm-n1.dts
+
+      - name: Build Kernel and Debian Packages
         run: |
-          # Verify toolchain is available
-          if ! command -v "${CROSS_COMPILE}gcc" &>/dev/null; then
-            echo "ERROR: Cross compiler not found: ${CROSS_COMPILE}gcc"
-            echo "Available aarch64 tools:"
-            ls -la /home/runner/toolchain/bin/ | grep aarch64 || echo "No toolchain found"
-            exit 1
-          fi
-          
-          # Set up build environment
+          set -euo pipefail
           export CC="${CROSS_COMPILE}gcc"
           echo "=== Build Environment ==="
           printenv | grep -E "(ARCH|CROSS_COMPILE|CC|KVER|LOCALVERSION)" | sort
           echo "=========================="
-          
-          cd $BUILD_STAGING_DIR
-          cp -v ../../.config .config
-          
-          echo "=== Configuring kernel ==="
-          time make -j$(nproc) olddefconfig
-          
-          echo "=== Building kernel (this may take 20-30 minutes) ==="
-          time make -j$(nproc) bindeb-pkg
 
-      - name: Extract files
+          cd "$BUILD_STAGING_DIR"
+          cp -v ../../.config .config
+
+          echo "=== Configuring kernel ==="
+          time make -j"$(nproc)" olddefconfig
+          if grep -q '^CONFIG_EFI_ZBOOT=y$' .config; then
+            echo "ERROR: CONFIG_EFI_ZBOOT must be disabled so /boot/vmlinuz-* is a raw ARM64 Image for U-Boot booti"
+            exit 1
+          fi
+
+          echo "=== Building kernel Debian packages ==="
+          time make -j"$(nproc)" bindeb-pkg
+
+      - name: Build n1-boot-extlinux companion package
         run: |
-          cd $BUILD_STAGING_DIR
-          echo "=== Extracting build artifacts ==="
-          
-          # Copy kernel image
-          if [[ -f "arch/arm64/boot/Image" ]]; then
-            cp arch/arm64/boot/Image $GITHUB_WORKSPACE
-            echo "✓ Copied kernel Image"
-          else
-            echo "✗ ERROR: Kernel Image not found"
+          set -euo pipefail
+          ./packaging/build_extlinux_deb.sh "$GITHUB_WORKSPACE"
+
+      - name: Extract and verify Debian packages
+        run: |
+          set -euo pipefail
+          cd "$BUILD_STAGING_DIR"
+          echo "=== Extracting .deb packages ==="
+          find ../ -maxdepth 1 -type f -name '*.deb' -exec cp -v '{}' "$GITHUB_WORKSPACE" \;
+
+          echo "=== Verifying linux-image .deb contents ==="
+          IMG_DEB="$(ls "$GITHUB_WORKSPACE"/linux-image-"${KVER}${LOCALVERSION}"_*.deb | grep -v -- '-dbg_' | head -n1)"
+          TMP_VERIFY="$(mktemp -d)"
+          dpkg-deb -x "$IMG_DEB" "$TMP_VERIFY"
+
+          VMLINUZ="${TMP_VERIFY}/boot/vmlinuz-${KVER}${LOCALVERSION}"
+          N1_DTB="${TMP_VERIFY}/usr/lib/linux-image-${KVER}${LOCALVERSION}/amlogic/meson-gxl-s905d-phicomm-n1.dtb"
+          test -f "$VMLINUZ" || (echo "ERROR: Missing $VMLINUZ in deb" && exit 1)
+          test -f "$N1_DTB"  || (echo "ERROR: Missing $N1_DTB in deb" && exit 1)
+
+          MAGIC="$(dd if="$VMLINUZ" bs=1 skip=56 count=4 2>/dev/null | tr -cd 'A-Za-z')"
+          if [[ "$MAGIC" != "ARMd" ]]; then
+            echo "ERROR: $VMLINUZ is not a raw ARM64 Image (magic=$MAGIC)"
+            file "$VMLINUZ"
             exit 1
           fi
-          
-          # Copy device tree files
-          if ls arch/arm64/boot/dts/amlogic/*.dtb &>/dev/null; then
-            cp arch/arm64/boot/dts/amlogic/*.dtb $GITHUB_WORKSPACE
-            echo "✓ Copied DTB files"
-          else
-            echo "✗ WARNING: No DTB files found"
-          fi
-          
-          # Copy debian packages
-          if find ../ -maxdepth 1 -type f -name '*.deb' | head -1 | read; then
-            find ../ -maxdepth 1 -type f -name '*.deb' -exec cp -v '{}' $GITHUB_WORKSPACE \;
-            echo "✓ Copied DEB packages"
-          else
-            echo "✗ ERROR: No DEB packages found"
-            exit 1
-          fi
+          echo "✓ Verified raw ARM64 Image (ARMd) in $IMG_DEB and N1 DTB present"
+          rm -rf "$TMP_VERIFY"
 
       - uses: actions/upload-artifact@v4.6.2
         with:
           name: Kernel ${{ env.KVER }}
           include-hidden-files: true
           path: |
-            install_kernel.sh
-            Image
-            *${{ env.KVER }}*
+            *.deb
             .config
-            *.dtb
 
       - name: ZIP FILES
         run: |
-          echo "=== Files to zip ==="
-          ls -la install_kernel.sh Image *$KVER* .config *.dtb || echo "Some files may be missing"
-          zip "$KVER.zip" install_kernel.sh Image *$KVER* .config *.dtb
+          set -euo pipefail
+          ls -lh *.deb .config
+          zip "${KVER}.zip" *.deb .config
 
       - name: Release
         uses: softprops/action-gh-release@v2

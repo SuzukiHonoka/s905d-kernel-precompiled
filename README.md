@@ -51,18 +51,16 @@
 
 # 安装
 
+本分支已改为纯 `.deb` 安装（自动安装内核、生成 `initrd.img`、同步 N1 DTB 并更新 `/boot/extlinux/extlinux.conf`，保留上一版本内核作为自动回退项，无需手工复制 `zImage`/`dtb` 或生成 `uInitrd`）。
+
 请在终端执行以下命令:
 
-```
-dpkg -i *deb
-mv /boot/zImage /boot/zImage.old
-cp ./*dtb /boot/dtb/amlogic/
-cp ./Image /boot/zImage
-sync
-reboot
+```bash
+sudo apt install ./n1-boot-extlinux_*.deb ./linux-image-*.deb ./linux-headers-*.deb
+sudo reboot
 ```
 
-请确认 uEnv 中指定的DTB路径为 **/dtb/amlogic/meson-gxl-s905d-phicomm-n1.dtb**
+自定义启动参数（如 `APPEND_ARGS`、`TIMEOUT`、`MAX_ENTRIES`）请编辑 `/etc/default/n1-extlinux` 后执行 `sudo update-n1-extlinux`。
 
 # 恢复
 

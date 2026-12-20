@@ -1,0 +1,80 @@
+From: Phicomm N1 Maintainer <starx@localhost>
+Subject: [PATCH] media: meson: vdec: do not decode into HEVC frames still in use
+
+A capture buffer can be requeued by userspace as soon as it was displayed, but
+the frame in it may still be a reference. The driver took the next queued buffer
+without checking, so a reference could be overwritten. Blocks were then
+predicted from the wrong picture, seen as displaced or blurred blocks.
+
+This happened 156 times in 4275 frames of a 1920x802 Main 10 film with 20
+buffers. With the check, all 4275 frames match software decoding within 1/255
+(16x16 block means), as do 2016 frames after random seeks.
+
+---
+ drivers/staging/media/meson/vdec/codec_hevc.c | 45
+ 1 file changed
+
+--- a/drivers/staging/media/meson/vdec/codec_hevc.c
++++ b/drivers/staging/media/meson/vdec/codec_hevc.c
+@@ -715,6 +715,50 @@
+ 	return NULL;
+ }
+ 
++/*
++ * Userspace may requeue a buffer as soon as it has been displayed, while the
++ * frame in it is still a reference. Take the first queued buffer that does not
++ * hold a frame in use.
++ */
++static struct vb2_v4l2_buffer *
++codec_hevc_get_dst_buf(struct amvdec_session *sess)
++{
++	struct codec_hevc *hevc = sess->priv;
++	struct v4l2_m2m_ctx *ctx = sess->m2m_ctx;
++	struct vb2_v4l2_buffer *vbuf = NULL;
++	struct v4l2_m2m_buffer *buf;
++	struct hevc_frame *frame;
++	unsigned long flags;
++
++	spin_lock_irqsave(&ctx->cap_q_ctx.rdy_spinlock, flags);
++	v4l2_m2m_for_each_dst_buf(ctx, buf) {
++		bool used = false;
++
++		list_for_each_entry(frame, &hevc->ref_frames_list, list) {
++			if (frame->vbuf->vb2_buf.index ==
++			    buf->vb.vb2_buf.index) {
++				used = true;
++				break;
++			}
++		}
++
++		if (!used) {
++			vbuf = &buf->vb;
++			break;
++		}
++	}
++	spin_unlock_irqrestore(&ctx->cap_q_ctx.rdy_spinlock, flags);
++
++	if (!vbuf) {
++		dev_warn_ratelimited(sess->core->dev,
++				     "No unreferenced dst buffer, expect artifacts\n");
++		return v4l2_m2m_dst_buf_remove(ctx);
++	}
++
++	v4l2_m2m_dst_buf_remove_by_buf(ctx, vbuf);
++	return vbuf;
++}
++
+ static struct hevc_frame *
+ codec_hevc_prepare_new_frame(struct amvdec_session *sess)
+ {
+@@ -728,7 +772,7 @@
+ 	if (!new_frame)
+ 		return NULL;
+ 
+-	vbuf = v4l2_m2m_dst_buf_remove(sess->m2m_ctx);
++	vbuf = codec_hevc_get_dst_buf(sess);
+ 	if (!vbuf) {
+ 		dev_err(sess->core->dev, "No dst buffer available\n");
+ 		return NULL;
+-- 
+2.43.0

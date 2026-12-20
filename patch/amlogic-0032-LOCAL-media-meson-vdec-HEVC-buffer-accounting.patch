@@ -1,0 +1,128 @@
+From: Phicomm N1 Maintainer <starx@localhost>
+Subject: [PATCH] media: meson: vdec: never queue more HEVC pictures than free buffers
+
+The number of free CAPTURE buffers was computed as "available - 3" in a u32, so
+it wrapped around with fewer than 3 available and everything was accepted. It
+also counted queued buffers that still hold a reference. The decoder then found
+no buffer and aborted, which left Kodi hanging. Use signed arithmetic and do not
+count buffers in use. Also limit what is queued before userspace has allocated
+its buffers, which can take seconds for 4K.
+
+---
+
+--- a/drivers/staging/media/meson/vdec/codec_hevc.c
++++ b/drivers/staging/media/meson/vdec/codec_hevc.c
+@@ -284,17 +284,33 @@
+ 	int is_10bit;
+ };
+ 
+-static u32 codec_hevc_num_pending_bufs(struct amvdec_session *sess)
++static int codec_hevc_num_pending_bufs(struct amvdec_session *sess)
+ {
+-	struct codec_hevc *hevc;
+-	u32 ret;
++	struct v4l2_m2m_ctx *ctx = sess->m2m_ctx;
++	struct codec_hevc *hevc = sess->priv;
++	struct v4l2_m2m_buffer *buf;
++	struct hevc_frame *frame;
++	unsigned long flags;
++	int ret;
+ 
+-	hevc = sess->priv;
+ 	if (!hevc)
+ 		return 0;
+ 
+ 	mutex_lock(&hevc->lock);
+ 	ret = hevc->frames_num;
++
++	/* Queued buffers that still hold a reference cannot be decoded into */
++	spin_lock_irqsave(&ctx->cap_q_ctx.rdy_spinlock, flags);
++	v4l2_m2m_for_each_dst_buf(ctx, buf) {
++		list_for_each_entry(frame, &hevc->ref_frames_list, list) {
++			if (frame->vbuf->vb2_buf.index ==
++			    buf->vb.vb2_buf.index) {
++				ret--;
++				break;
++			}
++		}
++	}
++	spin_unlock_irqrestore(&ctx->cap_q_ctx.rdy_spinlock, flags);
+ 	mutex_unlock(&hevc->lock);
+ 
+ 	return ret;
+--- a/drivers/staging/media/meson/vdec/codec_vp9.c
++++ b/drivers/staging/media/meson/vdec/codec_vp9.c
+@@ -678,7 +678,7 @@
+ 	mutex_unlock(&vp9->lock);
+ }
+ 
+-static u32 codec_vp9_num_pending_bufs(struct amvdec_session *sess)
++static int codec_vp9_num_pending_bufs(struct amvdec_session *sess)
+ {
+ 	struct codec_vp9 *vp9 = sess->priv;
+ 
+--- a/drivers/staging/media/meson/vdec/esparser.c
++++ b/drivers/staging/media/meson/vdec/esparser.c
+@@ -278,6 +278,7 @@
+  * everything that was queued.
+  */
+ #define ESPARSER_MAX_QUEUED_BUFS	80
++#define ESPARSER_MAX_INITIAL_BUFS	8
+ 
+ static u32 esparser_get_offset(struct amvdec_session *sess)
+ {
+@@ -303,7 +304,7 @@
+ 	struct amvdec_codec_ops *codec_ops = sess->fmt_out->codec_ops;
+ 	u32 payload_size = vb2_get_plane_payload(vb, 0);
+ 	dma_addr_t phy = vb2_dma_contig_plane_dma_addr(vb, 0);
+-	u32 num_dst_bufs = 0;
++	int num_dst_bufs = 0;
+ 	u32 offset;
+ 	u32 pad_size;
+ 	u32 wp, wp2;
+@@ -322,8 +323,21 @@
+ 			num_dst_bufs = codec_ops->num_pending_bufs(sess);
+ 
+ 		num_dst_bufs += v4l2_m2m_num_dst_bufs_ready(sess->m2m_ctx);
+-		num_dst_bufs -= 3;
++		num_dst_bufs -= sess->fmt_out->pixfmt == V4L2_PIX_FMT_VP9 ?
++				3 : 1;
+ 
++		/*
++		 * There are no CAPTURE buffers until the first headers have
++		 * been parsed and userspace has allocated them, which can take
++		 * seconds. Only queue a few pictures until then.
++		 */
++		if (!sess->streamon_cap)
++			num_dst_bufs = ESPARSER_MAX_INITIAL_BUFS;
++
++		/*
++		 * Never queue more pictures than there are buffers for: the
++		 * decoder cannot wait for one.
++		 */
+ 		if (esparser_vififo_get_free_space(sess) < payload_size ||
+ 		    atomic_read(&sess->esparser_queued_bufs) >= num_dst_bufs)
+ 			return -EAGAIN;
+--- a/drivers/staging/media/meson/vdec/vdec.h
++++ b/drivers/staging/media/meson/vdec/vdec.h
+@@ -115,7 +115,8 @@
+  * @start: mandatory call when the codec needs to initialize
+  * @stop: mandatory call when the codec needs to stop
+  * @load_extended_firmware: optional call to load additional firmware bits
+- * @num_pending_bufs: optional call to get the number of dst buffers on hold
++ * @num_pending_bufs: optional call to get the number of dst buffers on hold,
++ *		      minus the queued ones that cannot be used yet
+  * @can_recycle: optional call to know if the codec is ready to recycle
+  *		 a dst buffer
+  * @recycle: optional call to tell the codec to recycle a dst buffer. Must go
+@@ -132,7 +133,7 @@
+ 	int (*stop)(struct amvdec_session *sess);
+ 	int (*load_extended_firmware)(struct amvdec_session *sess,
+ 				      const u8 *data, u32 len);
+-	u32 (*num_pending_bufs)(struct amvdec_session *sess);
++	int (*num_pending_bufs)(struct amvdec_session *sess);
+ 	int (*can_recycle)(struct amvdec_core *core);
+ 	void (*recycle)(struct amvdec_core *core, u32 buf_idx);
+ 	void (*drain)(struct amvdec_session *sess);
+-- 
+2.43.0

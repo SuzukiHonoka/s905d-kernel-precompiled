@@ -1,0 +1,45 @@
+From: Phicomm N1 Maintainer <starx@localhost>
+Subject: [PATCH] media: meson: vdec: resume with the same buffers after a seek
+
+CAPTURE only starts once all buffers have been returned. If the headers are parsed
+before that, the session waits for it, but only resumed if new buffers had been
+allocated. Userspace keeps its buffers when they still fit, so decoding never
+continued.
+
+---
+
+--- a/drivers/staging/media/meson/vdec/vdec_helpers.c
++++ b/drivers/staging/media/meson/vdec/vdec_helpers.c
+@@ -509,6 +509,8 @@
+ 	static const struct v4l2_event ev = {
+ 		.type = V4L2_EVENT_SOURCE_CHANGE,
+ 		.u.src_change.changes = V4L2_EVENT_SRC_CH_RESOLUTION };
++	bool bufs_fit = sess->width == width && sess->height == height &&
++			dpb_size <= sess->num_dst_bufs;
+ 
+ 	v4l2_ctrl_s_ctrl(sess->ctrl_min_buf_capture, dpb_size);
+ 
+@@ -518,14 +520,16 @@
+ 	 * Check if the capture queue is already configured well for our
+ 	 * usecase. If so, keep decoding with it.
+ 	 */
+-	if (sess->streamon_cap &&
+-	    sess->width == width &&
+-	    sess->height == height &&
+-	    dpb_size <= sess->num_dst_bufs) {
++	if (sess->streamon_cap && bufs_fit) {
+ 		sess->fmt_out->codec_ops->resume(sess);
+ 	} else {
++		/*
++		 * After a seek, CAPTURE only starts once userspace has returned
++		 * all buffers. It does not allocate new ones if these still
++		 * fit, so do not wait for that.
++		 */
++		sess->changed_format = bufs_fit;
+ 		sess->status = STATUS_NEEDS_RESUME;
+-		sess->changed_format = 0;
+ 	}
+ 
+ 	sess->width = width;
+-- 
+2.43.0

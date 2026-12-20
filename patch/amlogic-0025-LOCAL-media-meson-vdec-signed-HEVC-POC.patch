@@ -1,0 +1,154 @@
+From: Phicomm N1 Maintainer <starx@localhost>
+Subject: [PATCH] media: meson: vdec: treat HEVC picture order counts as signed
+
+Picture order counts can be negative, for example for pictures before an IDR in
+output order, or after starting at a CRA picture whose POC LSBs are in the upper
+half of their range. The driver stored them as u32, so such pictures were never
+chosen for output and decoding hung once all buffers were in use. In practice
+about half of the seek points of open-GOP files froze playback. The low-delay
+check had the same problem.
+
+---
+ drivers/staging/media/meson/vdec/codec_hevc.c | 1 file changed
+
+--- a/drivers/staging/media/meson/vdec/codec_hevc.c
++++ b/drivers/staging/media/meson/vdec/codec_hevc.c
+@@ -51,7 +51,7 @@
+ #define MAX_TILE_COL_NUM	10
+ #define MAX_TILE_ROW_NUM	20
+ #define MAX_SLICE_NUM		800
+-#define INVALID_POC		0x80000000
++#define INVALID_POC		S32_MIN
+ 
+ /* HEVC Workspace layout */
+ #define MPRED_MV_BUF_SIZE 0x120000
+@@ -220,7 +220,7 @@
+ 	struct list_head list;
+ 	struct vb2_v4l2_buffer *vbuf;
+ 	u32 offset;
+-	u32 poc;
++	s32 poc;
+ 
+ 	int referenced;
+ 	int show;
+@@ -230,7 +230,7 @@
+ 	u32 cur_slice_type;
+ 
+ 	/* 2 lists (L0/L1) ; 800 slices ; 16 refs */
+-	u32 ref_poc_list[2][MAX_SLICE_NUM][MAX_REF_ACTIVE];
++	s32 ref_poc_list[2][MAX_SLICE_NUM][MAX_REF_ACTIVE];
+ 	u32 ref_num[2];
+ };
+ 
+@@ -260,10 +260,10 @@
+ 
+ 	/* Current Frame being handled */
+ 	struct hevc_frame *cur_frame;
+-	u32 curr_poc;
++	s32 curr_poc;
+ 	/* Collocated Reference Picture */
+ 	struct hevc_frame *col_frame;
+-	u32 col_poc;
++	s32 col_poc;
+ 
+ 	/* All ref frames used by the HW at a given time */
+ 	struct list_head ref_frames_list;
+@@ -274,7 +274,7 @@
+ 	/* Resolution minus the conformance window offsets */
+ 	u32 dst_width, dst_height;
+ 
+-	u32 prev_tid0_poc;
++	s32 prev_tid0_poc;
+ 	u32 slice_segment_addr;
+ 	u32 slice_addr;
+ 	u32 ldc_flag;
+@@ -393,7 +393,7 @@
+ 	frame->ref_num[1] = num_ref_idx_l1_active;
+ 
+ 	dev_dbg(sess->core->dev,
+-		"Frame %u; slice %u; slice_type %u; num_l0 %u; num_l1 %u\n",
++		"Frame %d; slice %u; slice_type %u; num_l0 %u; num_l1 %u\n",
+ 		frame->poc, frame->cur_slice_idx, params->p.slice_type,
+ 		frame->ref_num[0], frame->ref_num[1]);
+ }
+@@ -435,11 +435,11 @@
+ 	union rpm_param *param = &hevc->rpm_param;
+ 	struct hevc_frame *frame;
+ 	int i;
+-	u32 curr_poc = hevc->curr_poc;
++	s32 curr_poc = hevc->curr_poc;
+ 
+ 	list_for_each_entry(frame, &hevc->ref_frames_list, list) {
+ 		int is_referenced = 0;
+-		u32 poc_tmp;
++		s32 poc_tmp;
+ 
+ 		if (!frame->referenced)
+ 			continue;
+@@ -473,7 +473,7 @@
+ codec_hevc_get_next_ready_frame(struct codec_hevc *hevc)
+ {
+ 	struct hevc_frame *tmp, *ret = NULL;
+-	u32 poc = INT_MAX;
++	s32 poc = INT_MAX;
+ 
+ 	list_for_each_entry(tmp, &hevc->ref_frames_list, list) {
+ 		if ((tmp->poc < poc) && tmp->show) {
+@@ -496,7 +496,7 @@
+ 		    (hevc->frames_num <= tmp->num_reorder_pic))
+ 			break;
+ 
+-		dev_dbg(sess->core->dev, "DONE frame poc %u; vbuf %u\n",
++		dev_dbg(sess->core->dev, "DONE frame poc %d; vbuf %u\n",
+ 			tmp->poc, tmp->vbuf->vb2_buf.index);
+ 		amvdec_dst_buf_done_offset(sess, tmp->vbuf, tmp->offset,
+ 					   V4L2_FIELD_NONE, false);
+@@ -703,7 +703,7 @@
+ }
+ 
+ static struct hevc_frame *
+-codec_hevc_get_frame_by_poc(struct codec_hevc *hevc, u32 poc)
++codec_hevc_get_frame_by_poc(struct codec_hevc *hevc, s32 poc)
+ {
+ 	struct hevc_frame *tmp;
+ 
+@@ -1084,8 +1084,8 @@
+ 	struct amvdec_core *core = sess->core;
+ 	struct codec_hevc *hevc = sess->priv;
+ 	u32 *ref_num = frame->ref_num;
+-	u32 *ref_poc_l0 = frame->ref_poc_list[0][frame->cur_slice_idx];
+-	u32 *ref_poc_l1 = frame->ref_poc_list[1][frame->cur_slice_idx];
++	s32 *ref_poc_l0 = frame->ref_poc_list[0][frame->cur_slice_idx];
++	s32 *ref_poc_l1 = frame->ref_poc_list[1][frame->cur_slice_idx];
+ 	u32 val;
+ 	int i;
+ 
+@@ -1176,7 +1176,7 @@
+ }
+ 
+ static void codec_hevc_set_ref_list(struct amvdec_session *sess,
+-				    u32 ref_num, u32 *ref_poc_list)
++				    u32 ref_num, s32 *ref_poc_list)
+ {
+ 	struct codec_hevc *hevc = sess->priv;
+ 	struct hevc_frame *ref_frame;
+@@ -1189,7 +1189,7 @@
+ 		ref_frame = codec_hevc_get_frame_by_poc(hevc, ref_poc_list[i]);
+ 
+ 		if (!ref_frame) {
+-			dev_warn(core->dev, "Couldn't find ref. frame %u\n",
++			dev_warn(core->dev, "Couldn't find ref. frame %d\n",
+ 				 ref_poc_list[i]);
+ 			continue;
+ 		}
+@@ -1285,7 +1285,7 @@
+ 		return;
+ 	}
+ 
+-	prev_poc_lsb = hevc->prev_tid0_poc % max_poc_lsb;
++	prev_poc_lsb = hevc->prev_tid0_poc & (max_poc_lsb - 1);
+ 	prev_poc_msb = hevc->prev_tid0_poc - prev_poc_lsb;
+ 
+ 	if ((poc_lsb < prev_poc_lsb) &&
+-- 
+2.43.0

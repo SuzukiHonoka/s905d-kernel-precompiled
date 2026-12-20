@@ -1,0 +1,18 @@
+#!/bin/sh
+set -e
+
+case "$1" in
+    remove|abort-install|disappear)
+        for hook in /etc/initramfs/post-update.d/99-uboot /etc/kernel/preinst.d/initramfs-cleanup; do
+            base="$(basename "$hook")"
+            divert_to="/usr/share/n1-boot-extlinux/diverted/${base}"
+            if [ -n "$(dpkg-divert --list "$hook")" ]; then
+                dpkg-divert --package n1-boot-extlinux --remove --rename --divert "$divert_to" "$hook"
+            fi
+        done
+        rmdir /usr/share/n1-boot-extlinux/diverted 2>/dev/null || true
+        rmdir /usr/share/n1-boot-extlinux 2>/dev/null || true
+        ;;
+esac
+
+exit 0

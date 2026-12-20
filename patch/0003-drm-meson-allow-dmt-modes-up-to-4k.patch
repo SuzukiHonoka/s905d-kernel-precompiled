@@ -1,0 +1,50 @@
+From: Phicomm N1 Maintainer <starx@localhost>
+Subject: [PATCH] drm/meson: enable 2K/4K DMT modes and use 2.97Gbps PHY preset above 165MHz on GXL/GXM
+
+1. Upstream meson_venc_hdmi_supported_mode() caps non-CEA DMT modes at
+   1920x1920, rejecting 2560x1440@60Hz (241.5 MHz CVT-RB) PC monitors even
+   though mode_config allows 3840x2160 and the GXL HDMI PLL locks 241.5 MHz
+   cleanly (od=2, m=201). Raise the cap to 3840x2160.
+
+2. In meson_dw_hdmi.c, meson_hdmi_phy_setup_mode() for GXL/GXM only selects
+   the 2.97Gbps PHY drive/pre-emphasis preset at pixel_clock >= 297000 kHz,
+   leaving 2560x1440@60Hz (241500 kHz / 2.415 Gbps) under-driven on the
+   1.485 Gbps preset (causing HDMI green sparkles). Lower the 2.97Gbps PHY
+   threshold to >= 165000 kHz so modes above 1080p60 get proper signal drive.
+---
+ drivers/gpu/drm/meson/meson_dw_hdmi.c | 2 +-
+ drivers/gpu/drm/meson/meson_venc.c    | 4 ++--
+ 2 files changed, 3 insertions(+), 3 deletions(-)
+
+diff --git a/drivers/gpu/drm/meson/meson_dw_hdmi.c b/drivers/gpu/drm/meson/meson_dw_hdmi.c
+index 111111111111..222222222222 100644
+--- a/drivers/gpu/drm/meson/meson_dw_hdmi.c
++++ b/drivers/gpu/drm/meson/meson_dw_hdmi.c
+@@ -291,7 +291,7 @@ static void meson_hdmi_phy_setup_mode(struct meson_dw_hdmi *dw_hdmi,
+ 			/* 5.94Gbps, 3.7125Gbps */
+ 			regmap_write(priv->hhi, HHI_HDMI_PHY_CNTL0, 0x333d3282);
+ 			regmap_write(priv->hhi, HHI_HDMI_PHY_CNTL3, 0x2136315b);
+-		} else if (pixel_clock >= 297000) {
++		} else if (pixel_clock >= 165000) {
+ 			/* 2.97Gbps */
+ 			regmap_write(priv->hhi, HHI_HDMI_PHY_CNTL0, 0x33303382);
+ 			regmap_write(priv->hhi, HHI_HDMI_PHY_CNTL3, 0x2036315b);
+diff --git a/drivers/gpu/drm/meson/meson_venc.c b/drivers/gpu/drm/meson/meson_venc.c
+index 111111111111..222222222222 100644
+--- a/drivers/gpu/drm/meson/meson_venc.c
++++ b/drivers/gpu/drm/meson/meson_venc.c
+@@ -868,10 +868,10 @@ meson_venc_hdmi_supported_mode(const struct drm_display_mode *mode)
+ 			    DRM_MODE_FLAG_PVSYNC | DRM_MODE_FLAG_NVSYNC))
+ 		return MODE_BAD;
+ 
+-	if (mode->hdisplay < 400 || mode->hdisplay > 1920)
++	if (mode->hdisplay < 400 || mode->hdisplay > 3840)
+ 		return MODE_BAD_HVALUE;
+ 
+-	if (mode->vdisplay < 480 || mode->vdisplay > 1920)
++	if (mode->vdisplay < 480 || mode->vdisplay > 2160)
+ 		return MODE_BAD_VVALUE;
+ 
+ 	return MODE_OK;
+-- 
+2.43.0

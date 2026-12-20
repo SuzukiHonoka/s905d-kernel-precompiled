@@ -1,0 +1,199 @@
+#!/bin/bash
+set -euo pipefail
+
+CONF_FILE="/etc/default/n1-extlinux"
+BOOT_DIR="/boot"
+EXTLINUX_DIR="${BOOT_DIR}/extlinux"
+EXTLINUX_CONF="${EXTLINUX_DIR}/extlinux.conf"
+
+# Defaults (overridden by /etc/default/n1-extlinux)
+TIMEOUT=20
+DTB_RELPATH="amlogic/meson-gxl-s905d-phicomm-n1.dtb"
+MAX_ENTRIES=2
+MIN_BOOT_FREE_MB=16
+APPEND_ARGS="root=LABEL=ROOTFS rootflags=data=writeback rw console=ttyAML0,115200n8 console=tty0 no_console_suspend consoleblank=0 fsck.fix=yes fsck.repair=yes net.ifnames=0 random.trust_cpu=on nokaslr mitigations=off random.trust_bootloader=on usb-storage.quirks=152d:0576:u,174c:2362:u"
+
+if [[ -r "$CONF_FILE" ]]; then
+    # shellcheck source=/dev/null
+    source "$CONF_FILE"
+fi
+
+log()  { echo "update-n1-extlinux: $*" >&2; }
+warn() { echo "update-n1-extlinux: WARNING: $*" >&2; }
+
+if ! mountpoint -q "$BOOT_DIR"; then
+    warn "${BOOT_DIR} is not a mountpoint; skipping extlinux.conf update."
+    exit 0
+fi
+
+# Verify ARM64 Image header magic ("ARMd" at offset 56).
+# Rejects PE32+ EFI_ZBOOT binaries that U-Boot sysboot/booti cannot boot.
+is_arm64_image() {
+    local img="$1"
+    [[ -f "$img" && -r "$img" ]] || return 1
+    local magic
+    magic="$(dd if="$img" bs=1 skip=56 count=4 2>/dev/null | tr -cd 'A-Za-z')"
+    [[ "$magic" == "ARMd" ]]
+}
+
+boot_free_mb() {
+    df -Pm "$BOOT_DIR" | awk 'NR==2 {print $4}'
+}
+
+sort_versions_desc() {
+    if command -v linux-version >/dev/null 2>&1; then
+        linux-version sort --reverse
+    else
+        sort -Vr
+    fi
+}
+
+dtb_dir_rel="$(dirname "$DTB_RELPATH")"
+dtb_stem="$(basename "$DTB_RELPATH" .dtb)"
+
+sync_dtb_for_ver() {
+    local ver="$1"
+    local src="/usr/lib/linux-image-${ver}/${DTB_RELPATH}"
+    local dst_dir="${BOOT_DIR}/dtb/${dtb_dir_rel}"
+    local dst="${dst_dir}/${dtb_stem}-${ver}.dtb"
+    local fallback="${BOOT_DIR}/dtb/${DTB_RELPATH}"
+
+    if [[ -f "$src" ]]; then
+        mkdir -p "$dst_dir"
+        if [[ ! -f "$dst" ]] || ! cmp -s "$src" "$dst"; then
+            local free_mb
+            free_mb="$(boot_free_mb)"
+            if (( free_mb < MIN_BOOT_FREE_MB )); then
+                warn "Low free space on ${BOOT_DIR} (${free_mb} MiB < ${MIN_BOOT_FREE_MB} MiB); refusing to write ${dst}"
+                return 1
+            fi
+            cp "$src" "${dst}.tmp"
+            mv -f "${dst}.tmp" "$dst"
+            log "Installed DTB /dtb/${dtb_dir_rel}/${dtb_stem}-${ver}.dtb"
+        fi
+        echo "/dtb/${dtb_dir_rel}/${dtb_stem}-${ver}.dtb"
+        return 0
+    elif [[ -f "$dst" ]]; then
+        echo "/dtb/${dtb_dir_rel}/${dtb_stem}-${ver}.dtb"
+        return 0
+    elif [[ -f "$fallback" ]]; then
+        echo "/dtb/${DTB_RELPATH}"
+        return 0
+    fi
+    return 1
+}
+
+# Discover all /boot/vmlinuz-* versions
+declare -a all_versions=()
+shopt -s nullglob
+for vmlinuz in "${BOOT_DIR}"/vmlinuz-*; do
+    [[ -f "$vmlinuz" ]] || continue
+    all_versions+=("${vmlinuz#${BOOT_DIR}/vmlinuz-}")
+done
+shopt -u nullglob
+
+declare -a sorted_versions=()
+if (( ${#all_versions[@]} > 0 )); then
+    mapfile -t sorted_versions < <(printf '%s\n' "${all_versions[@]}" | sort_versions_desc)
+fi
+
+declare -a valid_labels=()
+declare -a valid_kernels=()
+declare -a valid_initrds=()
+declare -a valid_fdts=()
+declare -A used_initrds=()
+
+for ver in "${sorted_versions[@]}"; do
+    (( ${#valid_labels[@]} >= MAX_ENTRIES )) && break
+
+    img="${BOOT_DIR}/vmlinuz-${ver}"
+    initrd="${BOOT_DIR}/initrd.img-${ver}"
+
+    if ! is_arm64_image "$img"; then
+        log "Skipping ${img} (not a raw ARM64 Image; likely EFI_ZBOOT)"
+        continue
+    fi
+    if [[ ! -s "$initrd" ]]; then
+        log "Skipping ${ver} (missing or empty ${initrd})"
+        continue
+    fi
+
+    fdt_rel=""
+    if ! fdt_rel="$(sync_dtb_for_ver "$ver")"; then
+        warn "Skipping ${ver} (no DTB found for ${DTB_RELPATH})"
+        continue
+    fi
+
+    valid_labels+=("linux-${ver}")
+    valid_kernels+=("/vmlinuz-${ver}")
+    valid_initrds+=("/initrd.img-${ver}")
+    valid_fdts+=("$fdt_rel")
+    used_initrds["$initrd"]=1
+done
+
+# Safety gate: never overwrite a working extlinux.conf if no bootable raw ARM64 vmlinuz-* exists yet
+if (( ${#valid_labels[@]} == 0 )); then
+    log "No bootable raw ARM64 /boot/vmlinuz-* found yet; leaving existing ${EXTLINUX_CONF} untouched."
+    exit 0
+fi
+
+# Transition safety: if fewer than MAX_ENTRIES vmlinuz-* kernels exist and legacy /boot/zImage is valid,
+# preserve legacy /boot/zImage as an automatic fallback entry.
+if (( ${#valid_labels[@]} < MAX_ENTRIES )) && is_arm64_image "${BOOT_DIR}/zImage" && [[ -f "${BOOT_DIR}/dtb/${DTB_RELPATH}" ]]; then
+    legacy_initrd=""
+    shopt -s nullglob
+    declare -a leftover_initrds=()
+    for cand in "${BOOT_DIR}"/initrd.img-*; do
+        if [[ -s "$cand" && -z "${used_initrds[$cand]:-}" ]]; then
+            leftover_initrds+=("${cand#${BOOT_DIR}/initrd.img-}")
+        fi
+    done
+    shopt -u nullglob
+
+    if (( ${#leftover_initrds[@]} > 0 )); then
+        top_legacy_ver="$(printf '%s\n' "${leftover_initrds[@]}" | sort_versions_desc | head -n1)"
+        legacy_initrd="/initrd.img-${top_legacy_ver}"
+    elif [[ -s "${BOOT_DIR}/uInitrd" ]]; then
+        legacy_initrd="/uInitrd"
+    fi
+
+    if [[ -n "$legacy_initrd" ]]; then
+        valid_labels+=("legacy-zImage")
+        valid_kernels+=("/zImage")
+        valid_initrds+=("$legacy_initrd")
+        valid_fdts+=("/dtb/${DTB_RELPATH}")
+    fi
+fi
+
+mkdir -p "$EXTLINUX_DIR"
+tmp_conf="${EXTLINUX_CONF}.new"
+
+{
+    echo "# Auto-generated by update-n1-extlinux. Edit /etc/default/n1-extlinux to customize."
+    echo "TIMEOUT ${TIMEOUT}"
+    echo "DEFAULT ${valid_labels[0]}"
+    echo ""
+    for i in "${!valid_labels[@]}"; do
+        echo "LABEL ${valid_labels[$i]}"
+        echo "  LINUX ${valid_kernels[$i]}"
+        echo "  INITRD ${valid_initrds[$i]}"
+        echo "  FDT ${valid_fdts[$i]}"
+        echo "  APPEND ${APPEND_ARGS}"
+        echo ""
+    done
+} > "$tmp_conf"
+
+# Final sanity check on generated file before replacing active config
+if ! grep -q '^DEFAULT ' "$tmp_conf" || ! grep -q '^  LINUX ' "$tmp_conf" || ! grep -q '^  FDT ' "$tmp_conf"; then
+    rm -f "$tmp_conf"
+    warn "Generated extlinux.conf failed validation; keeping existing config."
+    exit 1
+fi
+
+if [[ -f "$EXTLINUX_CONF" ]]; then
+    cp -p "$EXTLINUX_CONF" "${EXTLINUX_CONF}.bak"
+fi
+mv -f "$tmp_conf" "$EXTLINUX_CONF"
+sync
+
+log "Updated ${EXTLINUX_CONF} (default=${valid_labels[0]}, entries=${#valid_labels[@]}, boot free=$(boot_free_mb) MiB)"

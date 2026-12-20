@@ -1,0 +1,46 @@
+From: Phicomm N1 Maintainer <starx@localhost>
+Subject: [PATCH] media: meson: vdec: wait for the interrupt thread before a drain
+
+50 ms without an interrupt counted as inactive even if the interrupt thread was
+still busy with the last one. On a loaded system a drain then ran too early and
+the end of the stream was never signalled.
+
+---
+
+--- a/drivers/staging/media/meson/vdec/vdec.c
++++ b/drivers/staging/media/meson/vdec/vdec.c
+@@ -133,8 +133,12 @@
+ 	u64 timeout = get_jiffies_64() +
+ 		      msecs_to_jiffies(VDEC_INACTIVE_TIMEOUT_MS);
+ 
+-	/* We consider 50ms with no IRQ to be inactive. */
+-	while (time_is_after_jiffies64(sess->last_irq_jiffies +
++	/*
++	 * We consider 50ms with no IRQ to be inactive. The interrupt thread can
++	 * take longer than that on a busy system, so wait for it first.
++	 */
++	while (synchronize_irq(sess->core->irq),
++	       time_is_after_jiffies64(sess->last_irq_jiffies +
+ 				       msecs_to_jiffies(50))) {
+ 		/* Never wait forever with the session lock held */
+ 		if (time_is_before_jiffies64(timeout)) {
+@@ -1027,11 +1031,16 @@
+ {
+ 	struct amvdec_core *core = data;
+ 	struct amvdec_session *sess = core->cur_sess;
++	irqreturn_t ret;
+ 
+ 	if (!sess)
+ 		return IRQ_HANDLED;
+ 
+-	return sess->fmt_out->codec_ops->threaded_isr(sess);
++	ret = sess->fmt_out->codec_ops->threaded_isr(sess);
++	/* The decoder continues now, so its next interrupt is still to come */
++	sess->last_irq_jiffies = get_jiffies_64();
++
++	return ret;
+ }
+ 
+ static const struct of_device_id vdec_dt_match[] = {
+-- 
+2.43.0

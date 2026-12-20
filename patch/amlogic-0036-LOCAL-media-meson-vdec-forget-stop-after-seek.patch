@@ -1,0 +1,29 @@
+From: Phicomm N1 Maintainer <starx@localhost>
+Subject: [PATCH] media: meson: vdec: forget an earlier stop command when OUTPUT stops
+
+V4L2_DEC_CMD_STOP marks the m2m context as stopped and nothing cleared that when
+decoding restarted. After a seek the first CAPTURE buffer was then returned as an
+empty last buffer, without an EOS event. FFmpeg took that as the end of the
+stream: the picture froze while the sound continued.
+
+---
+
+--- a/drivers/staging/media/meson/vdec/vdec.c
++++ b/drivers/staging/media/meson/vdec/vdec.c
+@@ -448,6 +448,14 @@
+ 			v4l2_m2m_buf_done(buf, VB2_BUF_STATE_ERROR);
+ 
+ 		sess->streamon_out = 0;
++
++		/*
++		 * Forget an earlier V4L2_DEC_CMD_STOP. Otherwise the first
++		 * buffer queued before CAPTURE restarts is returned as an
++		 * empty last buffer, and userspace sees the end of the stream
++		 * after a seek.
++		 */
++		v4l2_m2m_clear_state(sess->m2m_ctx);
+ 	} else {
+ 		/* Drain remaining refs if was still running */
+ 		if (sess->status >= STATUS_RUNNING && codec_ops->drain)
+-- 
+2.43.0

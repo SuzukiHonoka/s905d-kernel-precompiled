@@ -1,0 +1,62 @@
+From: Phicomm N1 Maintainer <starx@localhost>
+Subject: [PATCH] media: meson: vdec: do not use freed HEVC frames
+
+For I slices col_frame kept pointing at the collocated frame of an earlier
+picture, which may have been freed, and its buffer index was then read. This
+crashed the decoder's IRQ thread, after which no video could be decoded until a
+reboot. Always set col_frame for the current picture. Also clear the pointers
+when all frames are freed, and check them and the slice index before adding a
+slice to the current picture.
+
+---
+
+--- a/drivers/staging/media/meson/vdec/codec_hevc.c
++++ b/drivers/staging/media/meson/vdec/codec_hevc.c
+@@ -677,6 +677,9 @@
+ 		list_del(&tmp->list);
+ 		kvfree(tmp);
+ 	}
++
++	hevc->cur_frame = NULL;
++	hevc->col_frame = NULL;
+ }
+ 
+ static int codec_hevc_stop(struct amvdec_session *sess)
+@@ -1252,18 +1255,15 @@
+ 						       [cur_slice_idx]
+ 						       [col_ref];
+ 
+-	if (cur_frame->cur_slice_type == I_SLICE)
+-		goto end;
+-
+-	if (hevc->col_poc != INVALID_POC)
++	/* Never keep the previous picture's col_frame, it may have been freed */
++	hevc->col_frame = NULL;
++	if (cur_frame->cur_slice_type != I_SLICE &&
++	    hevc->col_poc != INVALID_POC)
+ 		hevc->col_frame = codec_hevc_get_frame_by_poc(hevc,
+ 							      hevc->col_poc);
+-	else
+-		hevc->col_frame = hevc->cur_frame;
+ 
+-end:
+ 	if (!hevc->col_frame)
+-		hevc->col_frame = hevc->cur_frame;
++		hevc->col_frame = cur_frame;
+ }
+ 
+ static void codec_hevc_update_pocs(struct amvdec_session *sess)
+@@ -1343,6 +1343,11 @@
+ 		if (!hevc->cur_frame)
+ 			return -1;
+ 	} else {
++		/* Joined in the middle of a picture, or too many slices */
++		if (!hevc->cur_frame ||
++		    hevc->cur_frame->cur_slice_idx >= MAX_SLICE_NUM - 1)
++			return -1;
++
+ 		hevc->cur_frame->cur_slice_idx++;
+ 	}
+ 
+-- 
+2.43.0

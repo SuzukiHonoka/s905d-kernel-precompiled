@@ -1,0 +1,23 @@
+#!/bin/sh
+set -e
+
+case "$1" in
+    configure)
+        mkdir -p /usr/share/n1-boot-extlinux/diverted
+        for hook in /etc/initramfs/post-update.d/99-uboot /etc/kernel/preinst.d/initramfs-cleanup; do
+            base="$(basename "$hook")"
+            divert_to="/usr/share/n1-boot-extlinux/diverted/${base}"
+            if [ -e "$hook" ] || dpkg-query -S "$hook" >/dev/null 2>&1; then
+                if [ -z "$(dpkg-divert --list "$hook")" ]; then
+                    dpkg-divert --package n1-boot-extlinux --add --rename --divert "$divert_to" "$hook"
+                fi
+            fi
+        done
+
+        if [ -x /usr/sbin/update-n1-extlinux ]; then
+            /usr/sbin/update-n1-extlinux || true
+        fi
+        ;;
+esac
+
+exit 0

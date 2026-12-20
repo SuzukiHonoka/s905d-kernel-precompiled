@@ -1,0 +1,35 @@
+From: Phicomm N1 Maintainer <starx@localhost>
+Subject: [PATCH] media: meson: vdec: do not abort on HEVC over decode status
+
+The firmware reports status 0xf when it runs past the end of a picture. The
+Amlogic driver clears the status and continues. Do the same instead of aborting
+the session, so that a damaged picture does not stop playback.
+
+---
+ drivers/staging/media/meson/vdec/codec_hevc.c | 1 file changed
+
+--- a/drivers/staging/media/meson/vdec/codec_hevc.c
++++ b/drivers/staging/media/meson/vdec/codec_hevc.c
+@@ -111,6 +111,7 @@
+ #define HEVC_DECPIC_DATA_ERROR               0xb
+ #define HEVC_SEI_DAT                         0xc
+ #define HEVC_SEI_DAT_DONE                    0xd
++#define HEVC_OVER_DECODE                     0xf
+ 
+ /* RPM misc_flag0 */
+ #define PCM_LOOP_FILTER_DISABLED_FLAG_BIT		0
+@@ -1478,6 +1479,12 @@
+ 		return IRQ_HANDLED;
+ 
+ 	mutex_lock(&hevc->lock);
++	if (dec_status == HEVC_OVER_DECODE) {
++		/* Not fatal: acknowledge it and let the firmware continue */
++		amvdec_write_dos(core, HEVC_DEC_STATUS_REG, HEVC_DEC_IDLE);
++		goto unlock;
++	}
++
+ 	if (dec_status != HEVC_SLICE_SEGMENT_DONE) {
+ 		dev_err(core->dev_dec, "Unrecognized dec_status: %08X\n",
+ 			dec_status);
+-- 
+2.43.0

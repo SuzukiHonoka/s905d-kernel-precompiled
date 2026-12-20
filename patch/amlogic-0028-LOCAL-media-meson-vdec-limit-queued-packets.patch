@@ -1,0 +1,89 @@
+From: Phicomm N1 Maintainer <starx@localhost>
+Subject: [PATCH] media: meson: vdec: limit the number of queued packets for all codecs
+
+Only VP9 and HEVC limited how many packets were queued in the VIFIFO. With H.264
+more than 400 could be queued, but FFmpeg tracks the timestamps of 128. After a
+seek all frames came out without a timestamp and Kodi dropped them, so the
+picture froze. Draining also had to decode everything queued. Limit it to 80.
+
+Timestamp records that never get a picture now also leave the queued count, so
+they cannot use up the limit.
+
+---
+
+--- a/drivers/staging/media/meson/vdec/esparser.c
++++ b/drivers/staging/media/meson/vdec/esparser.c
+@@ -272,6 +272,13 @@
+ 	return ret;
+ }
+ 
++/*
++ * The VIFIFO can hold hundreds of small pictures. Limit how many are queued:
++ * FFmpeg tracks the timestamps of 128 packets, and a drain has to decode
++ * everything that was queued.
++ */
++#define ESPARSER_MAX_QUEUED_BUFS	80
++
+ static u32 esparser_get_offset(struct amvdec_session *sess)
+ {
+ 	struct amvdec_core *core = sess->core;
+@@ -321,7 +328,9 @@
+ 		    atomic_read(&sess->esparser_queued_bufs) >= num_dst_bufs)
+ 			return -EAGAIN;
+ 
+-	} else if (esparser_vififo_get_free_space(sess) < payload_size) {
++	} else if (esparser_vififo_get_free_space(sess) < payload_size ||
++		   atomic_read(&sess->esparser_queued_bufs) >=
++		   ESPARSER_MAX_QUEUED_BUFS) {
+ 		return -EAGAIN;
+ 	}
+ 
+--- a/drivers/staging/media/meson/vdec/vdec_helpers.c
++++ b/drivers/staging/media/meson/vdec/vdec_helpers.c
+@@ -362,6 +362,9 @@
+ }
+ EXPORT_SYMBOL_GPL(amvdec_dst_buf_done);
+ 
++/* More than the 16 pictures H.264 and HEVC can reorder */
++#define MAX_OLDER_TIMESTAMPS	32
++
+ void amvdec_dst_buf_done_offset(struct amvdec_session *sess,
+ 				struct vb2_v4l2_buffer *vbuf,
+ 				u32 offset, u32 field, bool allow_drop)
+@@ -369,6 +372,7 @@
+ 	struct device *dev = sess->core->dev_dec;
+ 	struct amvdec_timestamp *match = NULL;
+ 	struct amvdec_timestamp *tmp, *n;
++	int older = 0;
+ 	struct v4l2_timecode timecode = { 0 };
+ 	u64 timestamp = 0;
+ 	u32 vbuf_flags = 0;
+@@ -386,11 +390,26 @@
+ 			if (tmp->used_count++ >= 32) {
+ 				list_del(&tmp->list);
+ 				kfree(tmp);
++				atomic_dec(&sess->esparser_queued_bufs);
+ 			}
+ 			break;
+ 		}
+ 
+ 		match = tmp;
++		older++;
++	}
++
++	/*
++	 * Records this far behind never got a picture (second fields, skipped
++	 * pictures). Drop them so that they do not count as queued forever.
++	 */
++	list_for_each_entry_safe(tmp, n, &sess->timestamps, list) {
++		if (tmp == match || older-- <= MAX_OLDER_TIMESTAMPS)
++			break;
++
++		list_del(&tmp->list);
++		kfree(tmp);
++		atomic_dec(&sess->esparser_queued_bufs);
+ 	}
+ 
+ 	if (!match) {
+-- 
+2.43.0

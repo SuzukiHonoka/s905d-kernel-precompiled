@@ -1,0 +1,12 @@
+Package: n1-boot-extlinux
+Version: 1.0.0
+Section: admin
+Priority: optional
+Architecture: all
+Maintainer: Starx <i@starx.ink>
+Depends: bash, coreutils, dpkg, util-linux
+Description: Automated extlinux.conf and DTB boot hooks for Phicomm N1
+ Maintains /boot/extlinux/extlinux.conf and versioned Phicomm N1 DTBs
+ automatically on dpkg/apt kernel install, upgrade, and removal.
+ Built for chainloaded mainline U-Boot booting raw ARM64 Image
+ (/boot/vmlinuz-*) and raw initramfs (/boot/initrd.img-*) directly.

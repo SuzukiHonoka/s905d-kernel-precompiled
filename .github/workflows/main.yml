@@ -1,12 +1,34 @@
 name: S905D KERNEL CI
+
 on:
+  schedule:
+    # Check kernel.org daily at 02:00 UTC (10:00 CST) for newer 6.18.x LTS releases
+    # Note: GitHub runs scheduled workflows on the repository's default branch.
+    - cron: "0 2 * * *"
   workflow_dispatch:
+    inputs:
+      kver:
+        description: "Optional kernel version override (e.g. 6.18.71); leave blank to auto-resolve"
+        required: false
+        default: ""
+        type: string
+      check_upstream:
+        description: "Check kernel.org for a newer 6.18.x LTS release"
+        required: false
+        default: true
+        type: boolean
+      auto_publish:
+        description: "On upgrade, bump KVER in workflow and publish GitHub Release after build passes"
+        required: false
+        default: true
+        type: boolean
   release:
     types: [published]
   push:
     branches:
       - "6.18"
-      - "6.x"
+    tags:
+      - "v*"
     paths:
       - ".config"
       - ".github/workflows/main.yml"
@@ -16,19 +38,118 @@ on:
       - "*.dts"
   watch:
     types: [started]
+
+permissions:
+  contents: write
+
+concurrency:
+  group: s905d-kernel-${{ github.ref }}
+  cancel-in-progress: false
+
 env:
-  KVER: 6.18.68
+  KERNEL_SERIES: "6.18"
+  KVER: 6.18.70
   ARCH: arm64
   CROSS_COMPILE: aarch64-none-linux-gnu-
   LOCALVERSION: -aml-s905d-starx-action
   # CI environment variables for scripts
   CI: true
   FORCE_REINSTALL: true
+
 jobs:
-  build:
+  resolve:
     runs-on: ubuntu-24.04
-    if: github.event.repository.owner.id == github.event.sender.id
+    if: github.event_name == 'schedule' || github.event.repository.owner.id == github.event.sender.id
+    outputs:
+      kver: ${{ steps.check.outputs.kver }}
+      should_build: ${{ steps.check.outputs.should_build }}
+      is_upgrade: ${{ steps.check.outputs.is_upgrade }}
+      auto_publish: ${{ steps.check.outputs.auto_publish }}
+    steps:
+      - name: Check kernel.org for newer LTS release
+        id: check
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_KVER: ${{ inputs.kver }}
+          INPUT_CHECK_UPSTREAM: ${{ inputs.check_upstream }}
+          INPUT_AUTO_PUBLISH: ${{ inputs.auto_publish }}
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          import re
+          import urllib.request
+
+          series = os.environ["KERNEL_SERIES"].strip()
+          pinned = os.environ["KVER"].strip()
+          event = os.environ["EVENT_NAME"]
+          input_kver = os.environ.get("INPUT_KVER", "").strip()
+          check_upstream = os.environ.get("INPUT_CHECK_UPSTREAM", "true").lower() == "true"
+          input_auto_publish = os.environ.get("INPUT_AUTO_PUBLISH", "true").lower() == "true"
+
+          def parse_ver(v: str):
+              return tuple(int(x) for x in v.split("."))
+
+          latest = pinned
+          if event == "schedule" or (event == "workflow_dispatch" and not input_kver and check_upstream):
+              req = urllib.request.Request(
+                  "https://www.kernel.org/releases.json",
+                  headers={"User-Agent": "s905d-kernel-precompiled-ci"},
+              )
+              with urllib.request.urlopen(req, timeout=30) as resp:
+                  data = json.load(resp)
+              prefix = series + "."
+              candidates = [
+                  r["version"]
+                  for r in data.get("releases", [])
+                  if isinstance(r.get("version"), str)
+                  and r["version"].startswith(prefix)
+                  and re.fullmatch(r"\d+\.\d+(\.\d+)?", r["version"])
+              ]
+              if not candidates:
+                  raise SystemExit(f"No {series}.x release found in kernel.org/releases.json")
+              latest = max(candidates, key=parse_ver)
+
+          if input_kver:
+              if not re.fullmatch(r"\d+\.\d+(\.\d+)?", input_kver):
+                  raise SystemExit(f"Invalid kver input: {input_kver}")
+              target = input_kver
+          elif event == "schedule" or (event == "workflow_dispatch" and check_upstream):
+              target = latest if parse_ver(latest) > parse_ver(pinned) else pinned
+          else:
+              target = pinned
+
+          is_upgrade = parse_ver(target) > parse_ver(pinned)
+          should_build = is_upgrade if event == "schedule" else True
+          auto_publish = is_upgrade and (
+              event == "schedule" or (event == "workflow_dispatch" and input_auto_publish)
+          )
+
+          with open(os.environ["GITHUB_OUTPUT"], "a") as fh:
+              fh.write(f"kver={target}\n")
+              fh.write(f"should_build={'true' if should_build else 'false'}\n")
+              fh.write(f"is_upgrade={'true' if is_upgrade else 'false'}\n")
+              fh.write(f"auto_publish={'true' if auto_publish else 'false'}\n")
+
+          summary = [
+              f"### Kernel Version Check (`{series}.x`)",
+              f"- **Event:** `{event}`",
+              f"- **Pinned KVER:** `{pinned}`",
+              f"- **Upstream latest (`kernel.org`):** `{latest}`",
+              f"- **Target KVER:** `{target}`",
+              f"- **Action:** `{'Upgrade build & publish' if auto_publish else ('Build' if should_build else 'Up to date — skipped')}`",
+          ]
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as fh:
+              fh.write("\n".join(summary) + "\n")
+          print("\n".join(summary))
+          PY
+
+  build:
+    needs: resolve
+    runs-on: ubuntu-24.04
+    if: needs.resolve.outputs.should_build == 'true'
     env:
+      KVER: ${{ needs.resolve.outputs.kver }}
       BUILD_DIR: ${{ github.workspace }}/build
     steps:
       - name: Set BUILD_STAGING_DIR
@@ -44,6 +165,7 @@ jobs:
           chmod +x install_kernel.sh
           chmod +x transfer.sh
           chmod +x packaging/build_extlinux_deb.sh
+          chmod +x packaging/build_firmware_deb.sh
 
       - name: Host info
         run: |
@@ -72,7 +194,7 @@ jobs:
         run: ./setup_aarch64_toolchain.sh
 
       - name: Download and uncompress kernel
-        run: ./setup_new_kernel.sh $KVER $BUILD_DIR
+        run: ./setup_new_kernel.sh "$KVER" "$BUILD_DIR"
 
       - name: Verify toolchain installation
         run: |
@@ -114,10 +236,11 @@ jobs:
           echo "=== Building kernel Debian packages ==="
           time make -j"$(nproc)" bindeb-pkg
 
-      - name: Build n1-boot-extlinux companion package
+      - name: Build Phicomm N1 companion packages
         run: |
           set -euo pipefail
           ./packaging/build_extlinux_deb.sh "$GITHUB_WORKSPACE"
+          ./packaging/build_firmware_deb.sh "$GITHUB_WORKSPACE"
 
       - name: Extract and verify Debian packages
         run: |
@@ -145,6 +268,21 @@ jobs:
           echo "✓ Verified raw ARM64 Image (ARMd) in $IMG_DEB and N1 DTB present"
           rm -rf "$TMP_VERIFY"
 
+          echo "=== Verifying n1-firmware-brcm .deb contents ==="
+          FW_DEB="$(ls "$GITHUB_WORKSPACE"/n1-firmware-brcm_*.deb | head -n1)"
+          TMP_FW="$(mktemp -d)"
+          dpkg-deb -x "$FW_DEB" "$TMP_FW"
+          for f in \
+            usr/lib/firmware/updates/brcm/brcmfmac43455-sdio.phicomm,n1.bin \
+            usr/lib/firmware/updates/brcm/brcmfmac43455-sdio.phicomm,n1.txt \
+            usr/lib/firmware/updates/brcm/brcmfmac43455-sdio.phicomm,n1.clm_blob \
+            usr/lib/firmware/updates/brcm/BCM4345C0.hcd \
+            etc/apt/preferences.d/99-no-raspi-firmware; do
+            test -f "${TMP_FW}/${f}" || (echo "ERROR: Missing ${f} in ${FW_DEB}" && exit 1)
+          done
+          echo "✓ Verified Phicomm N1 Wi-Fi/BT firmware and apt pin in $FW_DEB"
+          rm -rf "$TMP_FW"
+
       - uses: actions/upload-artifact@v4.6.2
         with:
           name: Kernel ${{ env.KVER }}
@@ -159,8 +297,34 @@ jobs:
           ls -lh *.deb .config
           zip "${KVER}.zip" *.deb .config
 
-      - name: Release
+      - name: Bump KVER in workflow after verified upgrade build
+        if: needs.resolve.outputs.auto_publish == 'true' && !startsWith(github.ref, 'refs/tags/')
+        run: |
+          set -euo pipefail
+          sed -i -E "s/^(  KVER:[[:space:]]*)[0-9]+\.[0-9]+(\.[0-9]+)?$/\1${KVER}/" .github/workflows/main.yml
+          if ! git diff --quiet .github/workflows/main.yml; then
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git add .github/workflows/main.yml
+            git commit -m "Bump Linux kernel to ${KVER} [skip ci]"
+            git push origin "HEAD:${GITHUB_REF_NAME}"
+          fi
+
+      - name: Publish GitHub Release (on tag push)
         uses: softprops/action-gh-release@v2
         if: startsWith(github.ref, 'refs/tags/')
         with:
-          files: ${{ env.KVER }}.zip
+          files: |
+            ${{ env.KVER }}.zip
+            *.deb
+
+      - name: Publish GitHub Release (on automated kernel upgrade)
+        uses: softprops/action-gh-release@v2
+        if: needs.resolve.outputs.auto_publish == 'true' && !startsWith(github.ref, 'refs/tags/')
+        with:
+          tag_name: v${{ env.KVER }}
+          name: Linux ${{ env.KVER }} (Phicomm N1 / S905D)
+          generate_release_notes: true
+          files: |
+            ${{ env.KVER }}.zip
+            *.deb

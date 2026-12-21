@@ -1,0 +1,24 @@
+n1-firmware-brcm — Phicomm N1 (AP6255 / BCM43455 + BCM4345C0) Firmware
+=======================================================================
+
+Installed under /usr/lib/firmware/updates/brcm/ so the Linux kernel firmware
+loader selects these board-specific files ahead of /usr/lib/firmware/, making
+Phicomm N1 Wi-Fi and Bluetooth immune to Ubuntu linux-firmware splits and
+release-upgrade diversion issues.
+
+Files & SHA-256:
+- brcmfmac43455-sdio.phicomm,n1.bin
+    CYW43455 SDIO standard firmware (wl0: 7.45.265 / FWID 01-b677b91b)
+    sha256: d608f866582519c0a28d86db43040f4f1b98dd1d153e72e9752586546b4a36c3
+- brcmfmac43455-sdio.phicomm,n1.txt
+    Ampak AP6255 NVRAM (#AP6255_NVRAM_V1.0_29052015, 37.4 MHz XTAL)
+    sha256: f434c3d64ceea0261459774c05093c374c4289e8c9be5f7013d4f9d1e47fd0cb
+- brcmfmac43455-sdio.phicomm,n1.clm_blob
+    CYW43455 CLM regulatory blob
+    sha256: 9823842cae9fb9a5dd1e5fb31f595516ec7deee341354bef30bb3026eee29cc1
+- BCM4345C0.hcd
+    BCM4345C0 UART Bluetooth patch (build 0382, 37.4 MHz)
+    sha256: 51c45e77ddad91a19e96dc8fb75295b2087c279940df2634b23baf71b6dea42c
+
+Also installs /etc/apt/preferences.d/99-no-raspi-firmware to prevent
+linux-firmware-raspi from being pulled onto non-Raspberry-Pi hardware.

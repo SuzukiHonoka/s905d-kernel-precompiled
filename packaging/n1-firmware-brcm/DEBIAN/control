@@ -1,0 +1,17 @@
+Package: n1-firmware-brcm
+Version: 1.0.0
+Section: non-free-firmware/kernel
+Priority: optional
+Architecture: all
+Maintainer: Starx <i@starx.ink>
+Description: Upgrade-proof Broadcom Wi-Fi and Bluetooth firmware for Phicomm N1
+ Installs self-contained, uncompressed BCM43455 Wi-Fi (AP6255 NVRAM + CLM
+ blob) and BCM4345C0 Bluetooth firmware into /usr/lib/firmware/updates/brcm/.
+ .
+ The Linux kernel firmware loader prioritizes /lib/firmware/updates/ ahead of
+ distribution firmware packages, ensuring Phicomm N1 wireless continues to work
+ across Ubuntu release upgrades and linux-firmware package splits without
+ colliding with distribution-managed files.
+ .
+ Also pins linux-firmware-raspi to priority -1 via apt preferences so Raspberry
+ Pi firmware diversions cannot override AP6255 NVRAM or Broadcom symlinks.

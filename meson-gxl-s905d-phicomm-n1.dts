@@ -86,12 +86,27 @@
 	status = "disabled";
 };
 
+&dwc2 {
+	/* Phicomm N1 only has 2x USB 2.0 host ports (via &dwc3); no OTG/peripheral port */
+	status = "disabled";
+};
+
 &dwc3 {
 	snps,usb2-lpm-disable;
 };
 
 &usb {
 	dr_mode = "host";
+};
+
+&sd_emmc_a {
+	/* Enable UHS-I SDR104 (1.8V vddio_boot) + hardware SDIO IRQ for AP6255/BCM43455 Wi-Fi */
+	sd-uhs-sdr12;
+	sd-uhs-sdr25;
+	sd-uhs-sdr50;
+	sd-uhs-sdr104;
+	max-frequency = <200000000>;
+	cap-sdio-irq;
 };
 
 &sdio {

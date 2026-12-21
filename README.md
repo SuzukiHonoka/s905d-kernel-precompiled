@@ -1,6 +1,6 @@
 # 构建状态
 
-![S905D KERNEL CI](https://github.com/SuzukiHonoka/s905d-kernel-precompiled/workflows/S905D%20KERNEL%20CI/badge.svg?branch=master)
+![S905D KERNEL CI](https://github.com/SuzukiHonoka/s905d-kernel-precompiled/workflows/S905D%20KERNEL%20CI/badge.svg?branch=6.18)
 
 # 关于不再构建 mainline 及 stable 内核分支的说明 
 
@@ -56,11 +56,12 @@
 请在终端执行以下命令:
 
 ```bash
-sudo apt install ./n1-boot-extlinux_*.deb ./linux-image-*.deb ./linux-headers-*.deb
+sudo apt install ./n1-boot-extlinux_*.deb ./n1-firmware-brcm_*.deb ./linux-image-*.deb ./linux-headers-*.deb
 sudo reboot
 ```
 
-自定义启动参数（如 `APPEND_ARGS`、`TIMEOUT`、`MAX_ENTRIES`）请编辑 `/etc/default/n1-extlinux` 后执行 `sudo update-n1-extlinux`。
+- `n1-firmware-brcm` 会将斐讯 N1 专用的 BCM43455 Wi-Fi（AP6255 NVRAM + CLM）与 BCM4345C0 蓝牙固件安装到内核优先路径 `/usr/lib/firmware/updates/brcm/`，并屏蔽 `linux-firmware-raspi`，避免 Ubuntu 跨版本升级或 `linux-firmware` 拆包导致 Wi-Fi/蓝牙失效。
+- 自定义启动参数（如 `APPEND_ARGS`、`TIMEOUT`、`MAX_ENTRIES`）请编辑 `/etc/default/n1-extlinux` 后执行 `sudo update-n1-extlinux`。
 
 # 恢复
 

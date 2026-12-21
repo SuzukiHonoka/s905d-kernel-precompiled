@@ -1,0 +1,3 @@
+Package: linux-firmware-raspi
+Pin: release *
+Pin-Priority: -1

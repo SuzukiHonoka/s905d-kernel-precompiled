@@ -1,0 +1,65 @@
+From: Phicomm N1 Maintainer <starx@localhost>
+Subject: [PATCH] drm/bridge: dw-hdmi: expand limited-range YCbCr to full-range RGB in CSC
+
+When converting YCbCr input to RGB output (!is_input_rgb && is_output_rgb),
+dw_hdmi_update_csc_coeffs() always loads csc_coeff_rgb_out_eitu601/709 with
+unity luma gain (0x2000 = 1.0x at csc_scale=1). On platforms whose display
+pipeline feeds limited-range YCbCr (16..235) into dw-hdmi (such as Amlogic
+Meson VPU via meson_viu RGB709_to_YUV709l_coeff and NV12 video overlay),
+this produces limited-range RGB (16..235) even when rgb_limited_range is
+false and the AVI InfoFrame signals Full-Range RGB (0..255) on PC/IT modes
+such as 2560x1440@60Hz. The result is lifted blacks (16) and peak white
+capped at 235 (~16% dimmer in linear luminance).
+
+Add limited-YCbCr (16..235, 16..240) to full-RGB (0..255) ITU-R BT.601 and
+BT.709 CSC matrices using csc_scale = 2 (matrix divisor 4096, 8-bit offset
+divisor 1), and select them when converting YCbCr to full-range RGB
+(!hdmi->hdmi_data.rgb_limited_range). Keep the existing 1.0x matrices when
+rgb_limited_range is true (CEA TV modes expecting limited-range RGB).
+---
+--- a/drivers/gpu/drm/bridge/synopsys/dw-hdmi.c
++++ b/drivers/gpu/drm/bridge/synopsys/dw-hdmi.c
+@@ -69,6 +69,20 @@
+ 	{ 0x2000, 0x0000, 0x3b61, 0x7e25 }
+ };
+ 
++/* Limited-range YCbCr (16..235, 16..240) -> Full-range RGB (0..255), csc_scale = 2 */
++static const u16 csc_coeff_rgb_full_out_eitu601[3][4] = {
++	{ 0x12a1, 0x72fe, 0x79bb, 0x0088 },
++	{ 0x12a1, 0x1989, 0x0000, 0x7f21 },
++	{ 0x12a1, 0x0000, 0x2047, 0x7eeb }
++};
++
++/* Limited-range YCbCr (16..235, 16..240) -> Full-range RGB (0..255), csc_scale = 2 */
++static const u16 csc_coeff_rgb_full_out_eitu709[3][4] = {
++	{ 0x12a1, 0x7779, 0x7c97, 0x004d },
++	{ 0x12a1, 0x1caf, 0x0000, 0x7f08 },
++	{ 0x12a1, 0x0000, 0x21cc, 0x7edf }
++};
++
+ static const u16 csc_coeff_rgb_in_eitu601[3][4] = {
+ 	{ 0x2591, 0x1322, 0x074b, 0x0000 },
+ 	{ 0x6535, 0x2000, 0x7acc, 0x0200 },
+@@ -1119,10 +1133,18 @@
+ 	is_output_rgb = hdmi_bus_fmt_is_rgb(hdmi->hdmi_data.enc_out_bus_format);
+ 
+ 	if (!is_input_rgb && is_output_rgb) {
+-		if (hdmi->hdmi_data.enc_out_encoding == V4L2_YCBCR_ENC_601)
+-			csc_coeff = &csc_coeff_rgb_out_eitu601;
+-		else
+-			csc_coeff = &csc_coeff_rgb_out_eitu709;
++		if (hdmi->hdmi_data.rgb_limited_range) {
++			if (hdmi->hdmi_data.enc_out_encoding == V4L2_YCBCR_ENC_601)
++				csc_coeff = &csc_coeff_rgb_out_eitu601;
++			else
++				csc_coeff = &csc_coeff_rgb_out_eitu709;
++		} else {
++			if (hdmi->hdmi_data.enc_out_encoding == V4L2_YCBCR_ENC_601)
++				csc_coeff = &csc_coeff_rgb_full_out_eitu601;
++			else
++				csc_coeff = &csc_coeff_rgb_full_out_eitu709;
++			csc_scale = 2;
++		}
+ 	} else if (is_input_rgb && !is_output_rgb) {
+ 		if (hdmi->hdmi_data.enc_out_encoding == V4L2_YCBCR_ENC_601)
+ 			csc_coeff = &csc_coeff_rgb_in_eitu601;

@@ -311,7 +311,7 @@ jobs:
           fi
 
       - name: Publish GitHub Release (on tag push)
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@v3
         if: startsWith(github.ref, 'refs/tags/')
         with:
           files: |
@@ -319,7 +319,7 @@ jobs:
             *.deb
 
       - name: Publish GitHub Release (on automated kernel upgrade)
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@v3
         if: needs.resolve.outputs.auto_publish == 'true' && !startsWith(github.ref, 'refs/tags/')
         with:
           tag_name: v${{ env.KVER }}

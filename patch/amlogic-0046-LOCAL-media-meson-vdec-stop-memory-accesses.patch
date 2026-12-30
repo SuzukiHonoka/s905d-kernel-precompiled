@@ -1,0 +1,261 @@
+From: Phicomm N1 Maintainer <starx@localhost>
+Subject: [PATCH] media: meson: vdec: stop memory accesses before power off
+
+VDEC_HEVC freed the buffers of its firmware and reference pictures while the
+core was still on, and nothing made sure that it was done writing to them.
+
+Free them after the core is off. On GX chips also close the port of the core in
+the memory controller first, and reset the HEVC core meanwhile, like the vendor
+driver does (vdec_poweroff() and hevc_reset_core() in the 3.14 kernel). Open the
+port again afterwards, so that an unpatched driver still works.
+
+Tested on the N1 with FFmpeg: same output, and it recovers after 16 kills. Not
+tested together with the encoder.
+
+---
+
+--- a/drivers/staging/media/meson/vdec/dos_regs.h
++++ b/drivers/staging/media/meson/vdec/dos_regs.h
+@@ -96,6 +96,10 @@
+ #define DOS_MEM_PD_VDEC		0xfcc0
+ #define DOS_MEM_PD_HEVC		0xfccc
+ #define DOS_SW_RESET3		0xfcd0
++	/* What the vendor driver resets with the memory requests off */
++	#define DOS_SW_RESET3_HEVC_CORE \
++		(BIT(3) | BIT(4) | BIT(8) | GENMASK(15, 11) | \
++		 GENMASK(19, 17) | BIT(24))
+ #define DOS_GCLK_EN3		0xfcd4
+ #define DOS_VDEC_MCRCC_STALL_CTRL	0xfd00
+ 
+--- a/drivers/staging/media/meson/vdec/hevc_regs.h
++++ b/drivers/staging/media/meson/vdec/hevc_regs.h
+@@ -137,6 +137,7 @@
+ #define HEVC_IMEM_DMA_CTRL 0xcd00
+ #define HEVC_IMEM_DMA_ADR 0xcd04
+ #define HEVC_IMEM_DMA_COUNT 0xcd08
++#define HEVC_LMEM_DMA_CTRL 0xcd40
+ 
+ #define HEVCD_IPP_TOP_CNTL 0xd000
+ #define HEVCD_IPP_LINEBUFF_BASE 0xd024
+--- a/drivers/staging/media/meson/vdec/vdec.c
++++ b/drivers/staging/media/meson/vdec/vdec.c
+@@ -1171,6 +1171,10 @@ static int vdec_probe(struct platform_device *pdev)
+ 	of_id = of_match_node(vdec_dt_match, dev->of_node);
+ 	core->platform = of_id->data;
+ 
++	ret = amvdec_dmc_init(core);
++	if (ret)
++		return ret;
++
+ 	if (core->platform->revision == VDEC_REVISION_G12A ||
+ 	    core->platform->revision == VDEC_REVISION_SM1) {
+ 		core->vdec_hevcf_clk = devm_clk_get(dev, "vdec_hevcf");
+--- a/drivers/staging/media/meson/vdec/vdec.h
++++ b/drivers/staging/media/meson/vdec/vdec.h
+@@ -70,6 +70,7 @@ struct amvdec_session;
+ struct amvdec_core {
+ 	void __iomem *dos_base;
+ 	void __iomem *esparser_base;
++	void __iomem *dmc_base;
+ 	struct regmap *regmap_ao;
+ 
+ 	struct device *dev;
+--- a/drivers/staging/media/meson/vdec/vdec_1.c
++++ b/drivers/staging/media/meson/vdec/vdec_1.c
+@@ -132,18 +132,6 @@ static u32 vdec_1_vififo_level(struct amvdec_session *sess)
+ 	return amvdec_read_dos(core, VLD_MEM_VIFIFO_LEVEL);
+ }
+ 
+-/* Let a transfer finish before the reset, as the vendor driver does */
+-static void vdec_1_wait_dma(struct amvdec_core *core, u32 reg, const char *name)
+-{
+-	int i = 1000;
+-
+-	while ((amvdec_read_dos(core, reg) & 0x8000) && --i)
+-		udelay(10);
+-
+-	if (!i)
+-		dev_warn(core->dev, "%s DMA still active when stopping\n", name);
+-}
+-
+ static void __vdec_1_stop(struct amvdec_session *sess)
+ {
+ 	struct amvdec_core *core = sess->core;
+@@ -153,13 +141,16 @@ static void __vdec_1_stop(struct amvdec_session *sess)
+ 	amvdec_write_dos(core, CPSR, 0);
+ 	amvdec_write_dos(core, ASSIST_MBOX1_MASK, 0);
+ 
+-	vdec_1_wait_dma(core, IMEM_DMA_CTRL, "IMEM");
+-	vdec_1_wait_dma(core, LMEM_DMA_CTRL, "LMEM");
++	/* Let a transfer finish before the reset, as the vendor driver does */
++	amvdec_wait_dma(core, IMEM_DMA_CTRL, "IMEM");
++	amvdec_wait_dma(core, LMEM_DMA_CTRL, "LMEM");
+ 
+ 	amvdec_write_dos(core, DOS_SW_RESET0, BIT(12) | BIT(11));
+ 	amvdec_write_dos(core, DOS_SW_RESET0, 0);
+ 	amvdec_read_dos(core, DOS_SW_RESET0);
+ 
++	amvdec_dmc_requests(core, DMC_REQ_VDEC_1, false);
++
+ 	/* enable vdec1 isolation */
+ 	if (core->platform->revision == VDEC_REVISION_SM1)
+ 		regmap_update_bits(core->regmap_ao, AO_RTI_GEN_PWR_ISO0,
+@@ -177,6 +168,9 @@ static void __vdec_1_stop(struct amvdec_session *sess)
+ 		regmap_update_bits(core->regmap_ao, AO_RTI_GEN_PWR_SLEEP0,
+ 				   GEN_PWR_VDEC_1, GEN_PWR_VDEC_1);
+ 
++	/* The core is off now. Leave the port as other drivers expect it */
++	amvdec_dmc_requests(core, DMC_REQ_VDEC_1, true);
++
+ 	if (sess->priv)
+ 		codec_ops->stop(sess);
+ }
+--- a/drivers/staging/media/meson/vdec/vdec_helpers.c
++++ b/drivers/staging/media/meson/vdec/vdec_helpers.c
+@@ -4,7 +4,9 @@
+  * Author: Maxime Jourdan <mjourdan@baylibre.com>
+  */
+ 
++#include <linux/delay.h>
+ #include <linux/gcd.h>
++#include <linux/io.h>
+ #include <media/v4l2-mem2mem.h>
+ #include <media/v4l2-event.h>
+ #include <media/videobuf2-dma-contig.h>
+@@ -56,6 +58,66 @@ void amvdec_update_shared_dos_bits(struct amvdec_core *core, u32 reg,
+ 	spin_unlock_irqrestore(&amvdec_shared_dos_lock, flags);
+ }
+ 
++/* The memory controller, which has no driver. Same address on all GX chips */
++#define GX_DMC_BASE	0xc8838000
++#define GX_DMC_SIZE	0x100
++	#define DMC_REQ_CTRL	0x00
++	#define DMC_CHAN_STS	0xc8
++
++static DEFINE_SPINLOCK(amvdec_dmc_lock);
++
++void amvdec_dmc_requests(struct amvdec_core *core, u32 port, bool enable)
++{
++	unsigned long flags;
++	u32 val;
++	int i;
++
++	if (!core->dmc_base)
++		return;
++
++	spin_lock_irqsave(&amvdec_dmc_lock, flags);
++	val = readl(core->dmc_base + DMC_REQ_CTRL);
++	val = enable ? val | port : val & ~port;
++	writel(val, core->dmc_base + DMC_REQ_CTRL);
++	spin_unlock_irqrestore(&amvdec_dmc_lock, flags);
++
++	if (enable)
++		return;
++
++	udelay(10);
++	/* The vendor driver only waits for this port */
++	if (port != DMC_REQ_HEVC)
++		return;
++
++	for (i = 0; i < 1000; i++) {
++		if (readl(core->dmc_base + DMC_CHAN_STS) & port)
++			return;
++		udelay(10);
++	}
++	dev_warn(core->dev, "Memory port %08x still active when stopping\n", port);
++}
++
++int amvdec_dmc_init(struct amvdec_core *core)
++{
++	if (core->platform->revision >= VDEC_REVISION_G12A)
++		return 0;
++
++	core->dmc_base = devm_ioremap(core->dev, GX_DMC_BASE, GX_DMC_SIZE);
++
++	return core->dmc_base ? 0 : -ENOMEM;
++}
++
++void amvdec_wait_dma(struct amvdec_core *core, u32 reg, const char *name)
++{
++	int i = 1000;
++
++	while ((amvdec_read_dos(core, reg) & 0x8000) && --i)
++		udelay(10);
++
++	if (!i)
++		dev_warn(core->dev, "%s DMA still active when stopping\n", name);
++}
++
+ u32 amvdec_read_parser(struct amvdec_core *core, u32 reg)
+ {
+ 	return readl_relaxed(core->esparser_base + reg);
+--- a/drivers/staging/media/meson/vdec/vdec_helpers.h
++++ b/drivers/staging/media/meson/vdec/vdec_helpers.h
+@@ -111,4 +111,29 @@ void amvdec_abort(struct amvdec_session *sess);
+  * @sess: current session
+  */
+ void amvdec_queue_input(struct amvdec_session *sess);
++
++/* Ports of the memory controller on GX chips */
++#define DMC_REQ_HEVC	BIT(4)
++#define DMC_REQ_VDEC_1	BIT(13)
++
++/**
++ * amvdec_dmc_requests() - Let a decoder core access the memory, or not
++ *
++ * Only for GX chips, does nothing on newer ones.
++ *
++ * @core: decoder core
++ * @port: DMC_REQ_HEVC or DMC_REQ_VDEC_1
++ * @enable: whether to accept requests
++ */
++void amvdec_dmc_requests(struct amvdec_core *core, u32 port, bool enable);
++int amvdec_dmc_init(struct amvdec_core *core);
++
++/**
++ * amvdec_wait_dma() - Wait until a DMA transfer of the firmware is done
++ *
++ * @core: decoder core
++ * @reg: control register of the DMA engine
++ * @name: name for the log
++ */
++void amvdec_wait_dma(struct amvdec_core *core, u32 reg, const char *name);
+ #endif
+--- a/drivers/staging/media/meson/vdec/vdec_hevc.c
++++ b/drivers/staging/media/meson/vdec/vdec_hevc.c
+@@ -120,9 +120,18 @@ static void __vdec_hevc_stop(struct amvdec_session *sess)
+ 	amvdec_write_dos(core, HEVC_ASSIST_MBOX1_MASK, 0);
+ 	/* Disable firmware processor */
+ 	amvdec_write_dos(core, HEVC_MPSR, 0);
+-
+-	if (sess->priv)
+-		codec_ops->stop(sess);
++	amvdec_write_dos(core, HEVC_CPSR, 0);
++	amvdec_wait_dma(core, HEVC_IMEM_DMA_CTRL, "HEVC IMEM");
++	amvdec_wait_dma(core, HEVC_LMEM_DMA_CTRL, "HEVC LMEM");
++
++	/* Stop all memory accesses, and forget those that did not finish */
++	amvdec_write_dos(core, HEVC_STREAM_CONTROL, 0);
++	if (core->dmc_base) {
++		amvdec_dmc_requests(core, DMC_REQ_HEVC, false);
++		amvdec_write_dos(core, DOS_SW_RESET3, DOS_SW_RESET3_HEVC_CORE);
++		amvdec_write_dos(core, DOS_SW_RESET3, 0);
++		amvdec_read_dos(core, DOS_SW_RESET3);
++	}
+ 
+ 	/* Enable VDEC_HEVC Isolation */
+ 	if (core->platform->revision == VDEC_REVISION_SM1)
+@@ -143,6 +152,13 @@ static void __vdec_hevc_stop(struct amvdec_session *sess)
+ 	else
+ 		regmap_update_bits(core->regmap_ao, AO_RTI_GEN_PWR_SLEEP0,
+ 				   GEN_PWR_VDEC_HEVC, GEN_PWR_VDEC_HEVC);
++
++	/* The core is off now. Leave the port as other drivers expect it */
++	amvdec_dmc_requests(core, DMC_REQ_HEVC, true);
++
++	/* Only free the buffers once the core cannot write to them anymore */
++	if (sess->priv)
++		codec_ops->stop(sess);
+ }
+ 
+ static int vdec_hevc_stop(struct amvdec_session *sess)

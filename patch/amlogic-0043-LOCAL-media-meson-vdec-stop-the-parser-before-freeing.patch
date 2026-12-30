@@ -1,0 +1,310 @@
+From: Phicomm N1 Maintainer <starx@localhost>
+Subject: [PATCH] media: meson: vdec: stop the parser before freeing its buffers
+
+Nothing stopped the ESPARSER when a session ended. Closing the device did not
+take the session lock either, so when a player was killed, the work that feeds
+the ESPARSER could still run while the clocks were switched off and the VIFIFO
+and the session were freed.
+
+Stop the ESPARSER first, and wait for the work before the session is freed. The
+work takes the session lock, so never wait for it with the lock held. Also let
+the DMA of the VDEC_1 firmware finish before the reset, and keep the interrupt
+off until a new session is complete.
+
+Based on the decoder fixes of s905-hwenc. Tested on the N1 with FFmpeg and Kodi:
+the output is unchanged, and playback works after a player was killed. Decoding
+and encoding at the same time ran for 30 minutes, which hung the box before.
+
+---
+
+--- a/drivers/staging/media/meson/vdec/esparser.c
++++ b/drivers/staging/media/meson/vdec/esparser.c
+@@ -481,17 +481,33 @@ void esparser_queue_all_src(struct work_struct *work)
+ 		container_of(work, struct amvdec_session, esparser_queue_work);
+ 
+ 	mutex_lock(&sess->lock);
++	/* The session was torn down while this waited for the lock */
++	if (READ_ONCE(sess->stopping))
++		goto unlock;
++
+ 	esparser_signal_src_change(sess);
+ 	v4l2_m2m_for_each_src_buf_safe(sess->m2m_ctx, buf, n) {
+-		if (sess->should_stop)
++		if (sess->should_stop || READ_ONCE(sess->stopping))
+ 			break;
+ 
+ 		if (esparser_queue(sess, &buf->vb) < 0)
+ 			break;
+ 	}
++unlock:
+ 	mutex_unlock(&sess->lock);
+ }
+ 
++/* Call with the clocks on, before the buffers of the session are freed */
++void esparser_stop(struct amvdec_core *core)
++{
++	amvdec_write_parser(core, PARSER_FETCH_CMD, 0);
++	amvdec_write_parser(core, PARSER_INT_ENABLE, 0);
++	/* Let a fetch that is under way finish */
++	usleep_range(2000, 3000);
++	amvdec_write_parser(core, PARSER_CONTROL, 0);
++	amvdec_write_parser(core, PARSER_INT_STATUS, 0xffff);
++}
++
+ int esparser_power_up(struct amvdec_session *sess)
+ {
+ 	struct amvdec_core *core = sess->core;
+--- a/drivers/staging/media/meson/vdec/esparser.h
++++ b/drivers/staging/media/meson/vdec/esparser.h
+@@ -13,6 +13,7 @@
+ 
+ int esparser_init(struct platform_device *pdev, struct amvdec_core *core);
+ int esparser_power_up(struct amvdec_session *sess);
++void esparser_stop(struct amvdec_core *core);
+ 
+ /**
+  * esparser_queue_eos() - write End Of Stream sequence to the ESPARSER
+--- a/drivers/staging/media/meson/vdec/vdec.c
++++ b/drivers/staging/media/meson/vdec/vdec.c
+@@ -168,6 +168,16 @@ static void vdec_poweroff(struct amvdec_session *sess)
+ 	if (codec_ops->drain)
+ 		codec_ops->drain(sess);
+ 
++	/*
++	 * The caller holds sess->lock, which the ESPARSER work needs, so do not
++	 * wait for the work here. If it waits for the lock, it sees
++	 * sess->stopping afterwards.
++	 */
++	cancel_work(&sess->esparser_queue_work);
++
++	/* It must not write to the VIFIFO anymore, which is freed next */
++	esparser_stop(sess->core);
++
+ 	vdec_ops->stop(sess);
+ 	clk_disable_unprepare(sess->core->dos_clk);
+ 	clk_disable_unprepare(sess->core->dos_parser_clk);
+@@ -192,7 +202,7 @@ static void vdec_m2m_device_run(void *priv)
+ {
+ 	struct amvdec_session *sess = priv;
+ 
+-	schedule_work(&sess->esparser_queue_work);
++	amvdec_queue_input(sess);
+ }
+ 
+ static void vdec_m2m_job_abort(void *priv)
+@@ -321,7 +331,7 @@ static void vdec_vb2_buf_queue(struct vb2_buffer *vb)
+ 	    vdec_codec_needs_recycle(sess))
+ 		vdec_queue_recycle(sess, vb);
+ 
+-	schedule_work(&sess->esparser_queue_work);
++	amvdec_queue_input(sess);
+ }
+ 
+ static int vdec_start_streaming(struct vb2_queue *q, unsigned int count)
+@@ -381,22 +391,31 @@ static int vdec_start_streaming(struct vb2_queue *q, unsigned int count)
+ 	atomic_set(&sess->esparser_queued_bufs, 0);
+ 	v4l2_ctrl_s_ctrl(sess->ctrl_min_buf_capture, 1);
+ 
++	sess->sequence_cap = 0;
++	sess->sequence_out = 0;
++
++	/*
++	 * The firmware starts in vdec_poweron(). Its first interrupt is replayed
++	 * once the session is complete, instead of being ignored.
++	 */
++	disable_irq(core->irq);
+ 	ret = vdec_poweron(sess);
+ 	if (ret) {
+ 		/* Keep the queue work away from the unclocked hardware */
+ 		sess->should_stop = 1;
++		enable_irq(core->irq);
+ 		goto vififo_free;
+ 	}
+ 
+-	sess->sequence_cap = 0;
+-	sess->sequence_out = 0;
+ 	if (vdec_codec_needs_recycle(sess))
+ 		sess->recycle_thread = kthread_run(vdec_recycle_thread, sess,
+ 						   "vdec_recycle");
+ 
+ 	sess->status = STATUS_INIT;
+-	core->cur_sess = sess;
+-	schedule_work(&sess->esparser_queue_work);
++	WRITE_ONCE(sess->stopping, 0);
++	WRITE_ONCE(core->cur_sess, sess);
++	enable_irq(core->irq);
++	amvdec_queue_input(sess);
+ 	return 0;
+ 
+ vififo_free:
+@@ -456,10 +475,14 @@ static void vdec_stop_streaming(struct vb2_queue *q)
+ 	struct amvdec_core *core = sess->core;
+ 	struct vb2_v4l2_buffer *buf;
+ 
++	/* Held by the ioctls that stop a queue, and by vdec_close() */
++	lockdep_assert_held(&sess->lock);
++
+ 	if (sess->status == STATUS_RUNNING ||
+ 	    sess->status == STATUS_INIT ||
+ 	    (sess->status == STATUS_NEEDS_RESUME &&
+ 	     (!sess->streamon_out || !sess->streamon_cap))) {
++		WRITE_ONCE(sess->stopping, 1);
+ 		if (vdec_codec_needs_recycle(sess))
+ 			kthread_stop(sess->recycle_thread);
+ 
+@@ -471,7 +494,7 @@ static void vdec_stop_streaming(struct vb2_queue *q)
+ 		vdec_reset_bufs_recycle(sess);
+ 		kfree(sess->priv);
+ 		sess->priv = NULL;
+-		core->cur_sess = NULL;
++		WRITE_ONCE(core->cur_sess, NULL);
+ 		sess->status = STATUS_STOPPED;
+ 		enable_irq(core->irq);
+ 	}
+@@ -991,7 +1014,20 @@ static int vdec_close(struct file *file)
+ {
+ 	struct amvdec_session *sess = file_to_amvdec_session(file);
+ 
++	/*
++	 * The ESPARSER work uses the queues and the session. Wait for it before
++	 * they are freed, but never with sess->lock held, which it takes too.
++	 */
++	WRITE_ONCE(sess->stopping, 1);
++	cancel_work_sync(&sess->esparser_queue_work);
++
++	mutex_lock(&sess->lock);
+ 	v4l2_m2m_ctx_release(sess->m2m_ctx);
++	mutex_unlock(&sess->lock);
++
++	/* Queued by an interrupt thread before the decoder was stopped */
++	cancel_work_sync(&sess->esparser_queue_work);
++
+ 	v4l2_m2m_release(sess->m2m_dev);
+ 	v4l2_fh_del(&sess->fh, file);
+ 	v4l2_fh_exit(&sess->fh);
+@@ -1016,7 +1052,7 @@ static const struct v4l2_file_operations vdec_fops = {
+ static irqreturn_t vdec_isr(int irq, void *data)
+ {
+ 	struct amvdec_core *core = data;
+-	struct amvdec_session *sess = core->cur_sess;
++	struct amvdec_session *sess = READ_ONCE(core->cur_sess);
+ 
+ 	/* Can be replayed after the session was stopped */
+ 	if (!sess)
+@@ -1030,7 +1066,7 @@ static irqreturn_t vdec_isr(int irq, void *data)
+ static irqreturn_t vdec_threaded_isr(int irq, void *data)
+ {
+ 	struct amvdec_core *core = data;
+-	struct amvdec_session *sess = core->cur_sess;
++	struct amvdec_session *sess = READ_ONCE(core->cur_sess);
+ 	irqreturn_t ret;
+ 
+ 	if (!sess)
+--- a/drivers/staging/media/meson/vdec/vdec.h
++++ b/drivers/staging/media/meson/vdec/vdec.h
+@@ -206,6 +206,7 @@ enum amvdec_status {
+  * @streamon_out: stream on flag for output queue
+  * @sequence_cap: capture sequence counter
+  * @sequence_out: output sequence counter
++ * @stopping: set from the teardown of a session until it starts again
+  * @should_stop: flag set if userspace signaled EOS via command
+  *		 or empty buffer
+  * @keyframe_found: flag set once a keyframe has been parsed
+@@ -261,6 +262,7 @@ struct amvdec_session {
+ 
+ 	unsigned int streamon_cap, streamon_out;
+ 	unsigned int sequence_cap, sequence_out;
++	unsigned int stopping;
+ 	unsigned int should_stop;
+ 	unsigned int keyframe_found;
+ 	unsigned int num_dst_bufs;
+--- a/drivers/staging/media/meson/vdec/vdec_1.c
++++ b/drivers/staging/media/meson/vdec/vdec_1.c
+@@ -132,6 +132,18 @@ static u32 vdec_1_vififo_level(struct amvdec_session *sess)
+ 	return amvdec_read_dos(core, VLD_MEM_VIFIFO_LEVEL);
+ }
+ 
++/* Let a transfer finish before the reset, as the vendor driver does */
++static void vdec_1_wait_dma(struct amvdec_core *core, u32 reg, const char *name)
++{
++	int i = 1000;
++
++	while ((amvdec_read_dos(core, reg) & 0x8000) && --i)
++		udelay(10);
++
++	if (!i)
++		dev_warn(core->dev, "%s DMA still active when stopping\n", name);
++}
++
+ static void __vdec_1_stop(struct amvdec_session *sess)
+ {
+ 	struct amvdec_core *core = sess->core;
+@@ -141,6 +153,9 @@ static void __vdec_1_stop(struct amvdec_session *sess)
+ 	amvdec_write_dos(core, CPSR, 0);
+ 	amvdec_write_dos(core, ASSIST_MBOX1_MASK, 0);
+ 
++	vdec_1_wait_dma(core, IMEM_DMA_CTRL, "IMEM");
++	vdec_1_wait_dma(core, LMEM_DMA_CTRL, "LMEM");
++
+ 	amvdec_write_dos(core, DOS_SW_RESET0, BIT(12) | BIT(11));
+ 	amvdec_write_dos(core, DOS_SW_RESET0, 0);
+ 	amvdec_read_dos(core, DOS_SW_RESET0);
+--- a/drivers/staging/media/meson/vdec/vdec_helpers.c
++++ b/drivers/staging/media/meson/vdec/vdec_helpers.c
+@@ -298,6 +298,13 @@ unlock:
+ }
+ EXPORT_SYMBOL_GPL(amvdec_remove_ts);
+ 
++void amvdec_queue_input(struct amvdec_session *sess)
++{
++	if (!READ_ONCE(sess->stopping))
++		schedule_work(&sess->esparser_queue_work);
++}
++EXPORT_SYMBOL_GPL(amvdec_queue_input);
++
+ static void dst_buf_done(struct amvdec_session *sess,
+ 			 struct vb2_v4l2_buffer *vbuf,
+ 			 u32 field, u64 timestamp,
+@@ -345,7 +352,7 @@ static void dst_buf_done(struct amvdec_session *sess,
+ 	v4l2_m2m_buf_done(vbuf, VB2_BUF_STATE_DONE);
+ 
+ 	/* Buffer done probably means the vififo got freed */
+-	schedule_work(&sess->esparser_queue_work);
++	amvdec_queue_input(sess);
+ }
+ 
+ void amvdec_dst_buf_done(struct amvdec_session *sess,
+@@ -477,7 +484,7 @@ void amvdec_drop_ts_offset(struct amvdec_session *sess, u32 offset)
+ 	}
+ 	spin_unlock_irqrestore(&sess->ts_spinlock, flags);
+ 
+-	schedule_work(&sess->esparser_queue_work);
++	amvdec_queue_input(sess);
+ }
+ EXPORT_SYMBOL_GPL(amvdec_drop_ts_offset);
+ 
+@@ -562,7 +569,7 @@ void amvdec_src_change(struct amvdec_session *sess, u32 width,
+ 	/* Only after the event, so that userspace finds it */
+ 	if (src_change_last) {
+ 		sess->signal_src_change = 1;
+-		schedule_work(&sess->esparser_queue_work);
++		amvdec_queue_input(sess);
+ 	}
+ }
+ EXPORT_SYMBOL_GPL(amvdec_src_change);
+--- a/drivers/staging/media/meson/vdec/vdec_helpers.h
++++ b/drivers/staging/media/meson/vdec/vdec_helpers.h
+@@ -102,4 +102,13 @@ void amvdec_src_change(struct amvdec_session *sess, u32 width,
+  * @sess: current session
+  */
+ void amvdec_abort(struct amvdec_session *sess);
++
++/**
++ * amvdec_queue_input() - Let the ESPARSER work look for more to do
++ *
++ * Does nothing while the session is torn down.
++ *
++ * @sess: current session
++ */
++void amvdec_queue_input(struct amvdec_session *sess);
+ #endif

@@ -2,18 +2,18 @@ name: S905D KERNEL CI
 
 on:
   schedule:
-    # Check kernel.org daily at 02:00 UTC (10:00 CST) for newer 6.18.x LTS releases
+    # Check kernel.org daily at 02:00 UTC (10:00 CST) for newer 7.3.x LTS releases
     # Note: GitHub runs scheduled workflows on the repository's default branch.
     - cron: "0 2 * * *"
   workflow_dispatch:
     inputs:
       kver:
-        description: "Optional kernel version override (e.g. 6.18.71); leave blank to auto-resolve"
+        description: "Optional kernel version override (e.g. 7.3.12); leave blank to auto-resolve"
         required: false
         default: ""
         type: string
       check_upstream:
-        description: "Check kernel.org for a newer 6.18.x LTS release"
+        description: "Check kernel.org for a newer 7.3.x LTS release"
         required: false
         default: true
         type: boolean
@@ -26,7 +26,7 @@ on:
     types: [published]
   push:
     branches:
-      - "6.18"
+      - "7.3"
     tags:
       - "v*"
     paths:
@@ -47,8 +47,8 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  KERNEL_SERIES: "6.18"
-  KVER: 6.18.70
+  KERNEL_SERIES: "7.3"
+  KVER: 7.3.11
   ARCH: arm64
   CROSS_COMPILE: aarch64-none-linux-gnu-
   LOCALVERSION: -aml-s905d-starx-action

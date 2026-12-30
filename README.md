@@ -1,6 +1,6 @@
 # 构建状态
 
-![S905D KERNEL CI](https://github.com/SuzukiHonoka/s905d-kernel-precompiled/workflows/S905D%20KERNEL%20CI/badge.svg?branch=6.18)
+![S905D KERNEL CI](https://github.com/SuzukiHonoka/s905d-kernel-precompiled/workflows/S905D%20KERNEL%20CI/badge.svg?branch=7.3)
 
 # 关于不再构建 mainline 及 stable 内核分支的说明 
 

@@ -52,7 +52,7 @@ usage() {
 # List available kernel versions
 list_kernel_versions() {
     echo "Fetching available kernel versions..."
-    local major_versions=("4" "5" "6")
+    local major_versions=("4" "5" "6" "7")
     
     # Check for available download tools
     local download_cmd=""

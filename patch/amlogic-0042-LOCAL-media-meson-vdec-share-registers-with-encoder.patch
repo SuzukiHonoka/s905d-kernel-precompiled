@@ -1,0 +1,133 @@
+From: Phicomm N1 Maintainer <starx@localhost>
+Subject: [PATCH] media: meson: vdec: keep the bits of the video encoder
+
+The HCODEC video encoder shares three registers with the decoder, but VDEC_1 and
+VDEC_HEVC wrote them as a whole. Starting an H.264 decoder switched off the clocks
+of a running encoder, and starting or stopping one changed its isolation.
+
+Change only the bits of the decoder. Two of the registers have no regmap lock, so
+export a lock for them, which the out-of-tree encoder driver (amvenc_v4l2 from
+s905-hwenc) takes as well.
+
+---
+
+--- a/drivers/staging/media/meson/vdec/dos_regs.h
++++ b/drivers/staging/media/meson/vdec/dos_regs.h
+@@ -88,7 +88,11 @@
+ 
+ #define DOS_SW_RESET0		0xfc00
+ #define DOS_GCLK_EN0		0xfc04
++	/* The HCODEC encoder uses bits 12 to 26 */
++	#define DOS_GCLK_EN0_VDEC_1	GENMASK(9, 0)
+ #define DOS_GEN_CTRL0		0xfc08
++	/* Which decoder reads the VIFIFO. The HCODEC encoder uses bit 0 */
++	#define DOS_GEN_CTRL0_VIFIFO_SEL	GENMASK(2, 1)
+ #define DOS_MEM_PD_VDEC		0xfcc0
+ #define DOS_MEM_PD_HEVC		0xfccc
+ #define DOS_SW_RESET3		0xfcd0
+--- a/drivers/staging/media/meson/vdec/vdec_1.c
++++ b/drivers/staging/media/meson/vdec/vdec_1.c
+@@ -19,6 +19,8 @@
+ #define AO_RTI_GEN_PWR_ISO0	0xec
+ 	#define GEN_PWR_VDEC_1 (BIT(3) | BIT(2))
+ 	#define GEN_PWR_VDEC_1_SM1 (BIT(1))
++	/* Isolation on older chips. Bits 4 and 5 belong to the HCODEC encoder */
++	#define GEN_PWR_VDEC_1_ISO (BIT(7) | BIT(6))
+ 
+ #define MC_SIZE			(4096 * 4)
+ 
+@@ -117,7 +119,8 @@ static void vdec_1_conf_esparser(struct amvdec_session *sess)
+ 	struct amvdec_core *core = sess->core;
+ 
+ 	/* VDEC_1 specific ESPARSER stuff */
+-	amvdec_write_dos(core, DOS_GEN_CTRL0, 0);
++	amvdec_update_shared_dos_bits(core, DOS_GEN_CTRL0,
++				      DOS_GEN_CTRL0_VIFIFO_SEL, 0);
+ 	amvdec_write_dos(core, VLD_MEM_VIFIFO_BUF_CNTL, 1);
+ 	amvdec_clear_dos_bits(core, VLD_MEM_VIFIFO_BUF_CNTL, 1);
+ }
+@@ -147,7 +150,8 @@ static void __vdec_1_stop(struct amvdec_session *sess)
+ 		regmap_update_bits(core->regmap_ao, AO_RTI_GEN_PWR_ISO0,
+ 				   GEN_PWR_VDEC_1_SM1, GEN_PWR_VDEC_1_SM1);
+ 	else
+-		regmap_write(core->regmap_ao, AO_RTI_GEN_PWR_ISO0, 0xc0);
++		regmap_update_bits(core->regmap_ao, AO_RTI_GEN_PWR_ISO0,
++				   GEN_PWR_VDEC_1_ISO, GEN_PWR_VDEC_1_ISO);
+ 	/* power off vdec1 memories */
+ 	amvdec_write_dos(core, DOS_MEM_PD_VDEC, 0xffffffff);
+ 	/* power off vdec1 */
+@@ -198,7 +202,8 @@ static int vdec_1_start(struct amvdec_session *sess)
+ 	amvdec_write_dos(core, DOS_SW_RESET0, 0xfffffffc);
+ 	amvdec_write_dos(core, DOS_SW_RESET0, 0x00000000);
+ 
+-	amvdec_write_dos(core, DOS_GCLK_EN0, 0x3ff);
++	amvdec_update_shared_dos_bits(core, DOS_GCLK_EN0,
++				      DOS_GCLK_EN0_VDEC_1, DOS_GCLK_EN0_VDEC_1);
+ 
+ 	/* enable VDEC Memories */
+ 	amvdec_write_dos(core, DOS_MEM_PD_VDEC, 0);
+@@ -207,7 +212,8 @@ static int vdec_1_start(struct amvdec_session *sess)
+ 		regmap_update_bits(core->regmap_ao, AO_RTI_GEN_PWR_ISO0,
+ 				   GEN_PWR_VDEC_1_SM1, 0);
+ 	else
+-		regmap_write(core->regmap_ao, AO_RTI_GEN_PWR_ISO0, 0);
++		regmap_update_bits(core->regmap_ao, AO_RTI_GEN_PWR_ISO0,
++				   GEN_PWR_VDEC_1_ISO, 0);
+ 	/* Reset DOS top registers */
+ 	amvdec_write_dos(core, DOS_VDEC_MCRCC_STALL_CTRL, 0);
+ 
+--- a/drivers/staging/media/meson/vdec/vdec_helpers.c
++++ b/drivers/staging/media/meson/vdec/vdec_helpers.c
+@@ -38,6 +38,24 @@ void amvdec_clear_dos_bits(struct amvdec_core *core, u32 reg, u32 val)
+ }
+ EXPORT_SYMBOL_GPL(amvdec_clear_dos_bits);
+ 
++/*
++ * DOS_GCLK_EN0 and DOS_GEN_CTRL0 also hold bits of the HCODEC video encoder. An
++ * encoder driver takes this lock through symbol_get() when it changes them.
++ */
++DEFINE_SPINLOCK(amvdec_shared_dos_lock);
++EXPORT_SYMBOL_GPL(amvdec_shared_dos_lock);
++
++void amvdec_update_shared_dos_bits(struct amvdec_core *core, u32 reg,
++				   u32 mask, u32 val)
++{
++	unsigned long flags;
++
++	spin_lock_irqsave(&amvdec_shared_dos_lock, flags);
++	amvdec_write_dos(core, reg,
++			 (amvdec_read_dos(core, reg) & ~mask) | (val & mask));
++	spin_unlock_irqrestore(&amvdec_shared_dos_lock, flags);
++}
++
+ u32 amvdec_read_parser(struct amvdec_core *core, u32 reg)
+ {
+ 	return readl_relaxed(core->esparser_base + reg);
+--- a/drivers/staging/media/meson/vdec/vdec_helpers.h
++++ b/drivers/staging/media/meson/vdec/vdec_helpers.h
+@@ -24,6 +24,11 @@ u32 amvdec_read_dos(struct amvdec_core *core, u32 reg);
+ void amvdec_write_dos(struct amvdec_core *core, u32 reg, u32 val);
+ void amvdec_write_dos_bits(struct amvdec_core *core, u32 reg, u32 val);
+ void amvdec_clear_dos_bits(struct amvdec_core *core, u32 reg, u32 val);
++
++/* For DOS registers that are shared with the HCODEC encoder */
++extern spinlock_t amvdec_shared_dos_lock;
++void amvdec_update_shared_dos_bits(struct amvdec_core *core, u32 reg,
++				   u32 mask, u32 val);
+ u32 amvdec_read_parser(struct amvdec_core *core, u32 reg);
+ void amvdec_write_parser(struct amvdec_core *core, u32 reg, u32 val);
+ 
+--- a/drivers/staging/media/meson/vdec/vdec_hevc.c
++++ b/drivers/staging/media/meson/vdec/vdec_hevc.c
+@@ -96,7 +96,8 @@ static void vdec_hevc_conf_esparser(struct amvdec_session *sess)
+ 	struct amvdec_core *core = sess->core;
+ 
+ 	/* set vififo_vbuf_rp_sel=>vdec_hevc */
+-	amvdec_write_dos(core, DOS_GEN_CTRL0, 3 << 1);
++	amvdec_update_shared_dos_bits(core, DOS_GEN_CTRL0,
++				      DOS_GEN_CTRL0_VIFIFO_SEL, 3 << 1);
+ 	amvdec_write_dos(core, HEVC_STREAM_CONTROL,
+ 			 amvdec_read_dos(core, HEVC_STREAM_CONTROL) | BIT(3));
+ 	amvdec_write_dos(core, HEVC_STREAM_CONTROL,
+-- 
+2.43.0

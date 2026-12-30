@@ -1,0 +1,264 @@
+From: Phicomm N1 Maintainer <starx@localhost>
+Subject: [PATCH] media: meson: vdec: optional 1/2x1/2 hardware downscale for >1080p HEVC
+
+CPU downscaling 4K HEVC to 1080p on the S905D is limited to ~9.5 fps even with
+cached CAPTURE buffers. The Amlogic GXL HEVC SAO block supports writing 1/2x1/2
+NV12 output via HEVC_SAO_CTRL5 (0x33 << 16) while keeping full-resolution FBC
+reference frames in internal buffers.
+
+Add the opt-in module parameter hevc_half_scale (default: off) that halves the
+CAPTURE resolution for HEVC streams wider than 1920 (divisible by 4). When
+enabled, 8-bit HEVC also uses FBC reference buffers (preserving BIT(3) in
+HEVCD_MPP_DECOMP_CTL1) so reference frames remain full resolution.
+
+Tested on the N1 (Linux 7.3.11) with FFmpeg and cached_capture=1:
+- 4K 8-bit HEVC -> 1080p NV12: 45.0 fps, 41% CPU, SSIM 0.9973
+- 4K 10-bit HEVC -> 1080p NV12: 34.7 fps, 51% CPU, SSIM 0.9961 (fits in 768 MiB CMA)
+- 1440p 8-bit HEVC -> 720p NV12: 78.3 fps, 49% CPU
+
+---
+
+--- a/drivers/staging/media/meson/vdec/codec_hevc.c	2026-12-30 18:36:11.355167967 +0800
++++ b/drivers/staging/media/meson/vdec/codec_hevc.c	2026-12-30 18:50:35.577363026 +0800
+@@ -4,7 +4,12 @@
+  * Copyright (C) 2015 Amlogic, Inc. All rights reserved.
+  */
+ 
++#include <linux/moduleparam.h>
+ #include <media/v4l2-mem2mem.h>
++
++static bool hevc_half_scale;
++module_param(hevc_half_scale, bool, 0644);
++MODULE_PARM_DESC(hevc_half_scale, "Output 1/2x1/2 NV12 for HEVC streams wider than 1920 (default: off)");
+ #include <media/videobuf2-dma-contig.h>
+ 
+ #include "codec_hevc.h"
+@@ -863,7 +868,7 @@
+ 	amvdec_write_dos(core, HEVC_SAO_PIC_SIZE_LCU,
+ 			 (hevc->lcu_x_num - 1) | (hevc->lcu_y_num - 1) << 16);
+ 
+-	if (codec_hevc_use_downsample(sess->pixfmt_cap, hevc->is_10bit) ||
++	if (codec_hevc_use_downsample_sess(sess, hevc->is_10bit) ||
+ 	    codec_hevc_use_mmu(core->platform->revision, sess->pixfmt_cap,
+ 			       hevc->is_10bit))
+ 		buf_y_paddr =
+@@ -872,8 +877,10 @@
+ 		buf_y_paddr =
+ 		       vb2_dma_contig_plane_dma_addr(vb, 0);
+ 
+-	if (codec_hevc_use_fbc(sess->pixfmt_cap, hevc->is_10bit)) {
++	if (codec_hevc_use_fbc_sess(sess, hevc->is_10bit)) {
+ 		val = amvdec_read_dos(core, HEVC_SAO_CTRL5) & ~0xff0000;
++		if (sess->half_scale)
++			val |= 0x33 << 16;
+ 		/* Write side of the compressed reference workaround */
+ 		if (!codec_hevc_use_mmu(core->platform->revision,
+ 					sess->pixfmt_cap, hevc->is_10bit))
+@@ -897,7 +904,7 @@
+ 			       hevc->is_10bit)) {
+ 		dma_addr_t header_adr = vb2_dma_contig_plane_dma_addr(vb, 0);
+ 
+-		if (codec_hevc_use_downsample(sess->pixfmt_cap, hevc->is_10bit))
++		if (codec_hevc_use_downsample_sess(sess, hevc->is_10bit))
+ 			header_adr = hevc->common.mmu_header_paddr[vb->index];
+ 		amvdec_write_dos(core, HEVC_CM_HEADER_START_ADDR, header_adr);
+ 		/* use HEVC_CM_HEADER_START_ADDR */
+@@ -952,14 +959,14 @@
+ 	val = amvdec_read_dos(core, HEVC_SAO_CTRL1) & ~0x3ff3;
+ 	val |= 0xff0; /* Set endianness for 2-bytes swaps (nv12) */
+ 	if (core->platform->revision < VDEC_REVISION_G12A) {
+-		if (!codec_hevc_use_fbc(sess->pixfmt_cap, hevc->is_10bit))
++		if (!codec_hevc_use_fbc_sess(sess, hevc->is_10bit))
+ 			val |= BIT(0); /* disable cm compression */
+ 		/* TOFIX: Handle Amlogic Framebuffer compression */
+ 	}
+ 
+ 	amvdec_write_dos(core, HEVC_SAO_CTRL1, val);
+ 
+-	if (!codec_hevc_use_fbc(sess->pixfmt_cap, hevc->is_10bit)) {
++	if (!codec_hevc_use_fbc_sess(sess, hevc->is_10bit)) {
+ 		/* no downscale for NV12 */
+ 		val = amvdec_read_dos(core, HEVC_SAO_CTRL5) & ~0xff0000;
+ 		amvdec_write_dos(core, HEVC_SAO_CTRL5, val);
+@@ -1167,7 +1174,7 @@
+ 	int l0_cnt = 0;
+ 	int l1_cnt = 0x7fff;
+ 
+-	if (!codec_hevc_use_fbc(sess->pixfmt_cap, hevc->is_10bit)) {
++	if (!codec_hevc_use_fbc_sess(sess, hevc->is_10bit)) {
+ 		l0_cnt = hevc->cur_frame->ref_num[0];
+ 		l1_cnt = hevc->cur_frame->ref_num[1];
+ 	}
+@@ -1238,7 +1245,7 @@
+ 			continue;
+ 		}
+ 
+-		if (codec_hevc_use_fbc(sess->pixfmt_cap, hevc->is_10bit)) {
++		if (codec_hevc_use_fbc_sess(sess, hevc->is_10bit)) {
+ 			buf_id_y = ref_frame->vbuf->vb2_buf.index;
+ 			buf_id_uv = buf_id_y;
+ 		} else {
+@@ -1521,10 +1528,10 @@
+ 	 * Read side of the compressed reference workaround. Without both bits
+ 	 * the reference cache returns wrong chroma, seen as green patches.
+ 	 */
+-	if (codec_hevc_use_fbc(sess->pixfmt_cap, hevc->is_10bit) &&
++	if (codec_hevc_use_fbc_sess(sess, hevc->is_10bit) &&
+ 	    !codec_hevc_use_mmu(sess->core->platform->revision,
+ 				sess->pixfmt_cap, hevc->is_10bit))
+-		amvdec_write_dos(sess->core, HEVCD_MPP_DECOMP_CTL1, BIT(0));
++		amvdec_write_dos(sess->core, HEVCD_MPP_DECOMP_CTL1, (hevc->is_10bit ? 0 : BIT(3)) | BIT(0));
+ 	codec_hevc_process_segment_header(sess);
+ 	if (codec_hevc_process_segment(sess))
+ 		codec_hevc_skip_slice(sess);
+@@ -1556,7 +1563,16 @@
+ 	sess->keyframe_found = 1;
+ 	codec_hevc_fetch_rpm(sess);
+ 	if (codec_hevc_process_rpm(hevc)) {
+-		amvdec_src_change(sess, hevc->dst_width, hevc->dst_height, 16,
++		u32 out_w = hevc->dst_width;
++		u32 out_h = hevc->dst_height;
++
++		sess->half_scale = hevc_half_scale && out_w > 1920 &&
++				   !(out_w & 3) && !(out_h & 3);
++		if (sess->half_scale) {
++			out_w >>= 1;
++			out_h >>= 1;
++		}
++		amvdec_src_change(sess, out_w, out_h, 16,
+ 				  hevc->is_10bit ? 10 : 8);
+ 		goto unlock;
+ 	}
+--- a/drivers/staging/media/meson/vdec/codec_hevc_common.c	2026-12-30 17:22:46.880155816 +0800
++++ b/drivers/staging/media/meson/vdec/codec_hevc_common.c	2026-12-30 18:50:35.576839964 +0800
+@@ -32,11 +32,11 @@
+ 	struct amvdec_core *core = sess->core;
+ 	u32 use_mmu = codec_hevc_use_mmu(core->platform->revision,
+ 					 sess->pixfmt_cap, is_10bit);
+-	u32 body_size = amvdec_amfbc_body_size(sess->width, sess->height,
++	u32 body_size = amvdec_amfbc_body_size(sess->half_scale ? sess->width * 2 : sess->width, sess->half_scale ? sess->height * 2 : sess->height,
+ 					       is_10bit, use_mmu);
+-	u32 head_size = amvdec_amfbc_head_size(sess->width, sess->height);
++	u32 head_size = amvdec_amfbc_head_size(sess->half_scale ? sess->width * 2 : sess->width, sess->half_scale ? sess->height * 2 : sess->height);
+ 
+-	if (!codec_hevc_use_fbc(sess->pixfmt_cap, is_10bit)) {
++	if (!codec_hevc_use_fbc_sess(sess, is_10bit)) {
+ 		/* Enable 2-plane reference read mode */
+ 		amvdec_write_dos(core, HEVCD_MPP_DECOMP_CTL1, BIT(31));
+ 		return;
+@@ -98,12 +98,12 @@
+ 
+ 		idx = vb->index;
+ 
+-		if (codec_hevc_use_fbc(sess->pixfmt_cap, is_10bit))
++		if (codec_hevc_use_fbc_sess(sess, is_10bit))
+ 			buf_y_paddr = comm->fbc_buffer_paddr[idx];
+ 		else
+ 			buf_y_paddr = vb2_dma_contig_plane_dma_addr(vb, 0);
+ 
+-		if (codec_hevc_use_fbc(sess->pixfmt_cap, is_10bit)) {
++		if (codec_hevc_use_fbc_sess(sess, is_10bit)) {
+ 			val = buf_y_paddr | (idx << 8) | 1;
+ 			amvdec_write_dos(core, HEVCD_MPP_ANC2AXI_TBL_CMD_ADDR,
+ 					 val);
+@@ -118,7 +118,7 @@
+ 		}
+ 	}
+ 
+-	if (codec_hevc_use_fbc(sess->pixfmt_cap, is_10bit))
++	if (codec_hevc_use_fbc_sess(sess, is_10bit))
+ 		val = buf_y_paddr | (idx << 8) | 1;
+ 	else
+ 		val = buf_y_paddr | ((idx * 2) << 8) | 1;
+@@ -156,7 +156,7 @@
+ 		if (!vb)
+ 			continue;
+ 
+-		if (codec_hevc_use_downsample(pixfmt_cap, is_10bit)) {
++		if (codec_hevc_use_downsample_sess(sess, is_10bit)) {
+ 			if (codec_hevc_use_mmu(revision, pixfmt_cap, is_10bit))
+ 				buf_y_paddr = comm->mmu_header_paddr[idx];
+ 			else
+@@ -168,7 +168,7 @@
+ 		amvdec_write_dos(core, HEVCD_MPP_ANC2AXI_TBL_DATA,
+ 				 buf_y_paddr >> 5);
+ 
+-		if (!codec_hevc_use_fbc(pixfmt_cap, is_10bit)) {
++		if (!codec_hevc_use_fbc_sess(sess, is_10bit)) {
+ 			buf_uv_paddr = vb2_dma_contig_plane_dma_addr(vb, 1);
+ 			amvdec_write_dos(core, HEVCD_MPP_ANC2AXI_TBL_DATA,
+ 					 buf_uv_paddr >> 5);
+@@ -233,7 +233,7 @@
+ 				     sess->pixfmt_cap,
+ 				sess->bitdepth == 10 ? 1 : 0);
+ 
+-	am21_size = amvdec_amfbc_size(sess->width, sess->height,
++	am21_size = amvdec_amfbc_size(sess->half_scale ? sess->width * 2 : sess->width, sess->half_scale ? sess->height * 2 : sess->height,
+ 				      sess->bitdepth == 10 ? 1 : 0, use_mmu);
+ 
+ 	for (i = 0; i < MAX_REF_PIC_NUM; ++i) {
+@@ -270,7 +270,7 @@
+ 	use_mmu = codec_hevc_use_mmu(revision, sess->pixfmt_cap,
+ 				     is_10bit);
+ 
+-	am21_size = amvdec_amfbc_size(sess->width, sess->height,
++	am21_size = amvdec_amfbc_size(sess->half_scale ? sess->width * 2 : sess->width, sess->half_scale ? sess->height * 2 : sess->height,
+ 				      is_10bit, use_mmu);
+ 
+ 	for (idx = 0; idx < vb2_get_num_buffers(codec_hevc_cap_queue(sess));
+@@ -289,7 +289,7 @@
+ 	}
+ 
+ 	if (codec_hevc_use_mmu(revision, sess->pixfmt_cap, is_10bit) &&
+-	    codec_hevc_use_downsample(sess->pixfmt_cap, is_10bit)) {
++	    codec_hevc_use_downsample_sess(sess, is_10bit)) {
+ 		ret = codec_hevc_alloc_mmu_headers(sess, comm);
+ 		if (ret) {
+ 			codec_hevc_free_fbc_buffers(sess, comm);
+@@ -319,7 +319,7 @@
+ 
+ 	if (codec_hevc_use_mmu(core->platform->revision,
+ 			       sess->pixfmt_cap, is_10bit) ||
+-	    codec_hevc_use_downsample(sess->pixfmt_cap, is_10bit)) {
++	    codec_hevc_use_downsample_sess(sess, is_10bit)) {
+ 		ret = codec_hevc_alloc_fbc_buffers(sess, comm);
+ 		if (ret)
+ 			return ret;
+@@ -349,7 +349,7 @@
+ 	use_mmu = codec_hevc_use_mmu(sess->core->platform->revision,
+ 				     sess->pixfmt_cap, is_10bit);
+ 
+-	size = amvdec_amfbc_size(sess->width, sess->height, is_10bit,
++	size = amvdec_amfbc_size(sess->half_scale ? sess->width * 2 : sess->width, sess->half_scale ? sess->height * 2 : sess->height, is_10bit,
+ 				 use_mmu);
+ 
+ 	nb_pages = size / PAGE_SIZE;
+--- a/drivers/staging/media/meson/vdec/codec_hevc_common.h	2026-12-30 17:22:46.760489176 +0800
++++ b/drivers/staging/media/meson/vdec/codec_hevc_common.h	2026-12-30 18:50:35.576651145 +0800
+@@ -30,6 +30,16 @@
+ };
+ 
+ /* Returns 1 if we must use framebuffer compression */
++static inline int codec_hevc_use_fbc_sess(struct amvdec_session *sess, int is_10bit)
++{
++	return is_10bit || sess->half_scale;
++}
++
++static inline int codec_hevc_use_downsample_sess(struct amvdec_session *sess, int is_10bit)
++{
++	return is_10bit || sess->half_scale;
++}
++
+ static inline int codec_hevc_use_fbc(u32 pixfmt, int is_10bit)
+ {
+ 	/* TOFIX: Handle Amlogic Compressed buffer for 8bit also */
+--- a/drivers/staging/media/meson/vdec/vdec.h	2026-12-30 18:36:11.364917939 +0800
++++ b/drivers/staging/media/meson/vdec/vdec.h	2026-12-30 18:50:35.576431134 +0800
+@@ -253,6 +253,7 @@
+ 	u32 height;
+ 	u32 colorspace;
+ 	u32 bitdepth;
++	bool half_scale;
+ 	u8 ycbcr_enc;
+ 	u8 quantization;
+ 	u8 xfer_func;

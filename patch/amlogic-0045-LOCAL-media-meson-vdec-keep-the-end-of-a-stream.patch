@@ -1,0 +1,202 @@
+From: Phicomm N1 Maintainer <starx@localhost>
+Subject: [PATCH] media: meson: vdec: decode all input before the end of a stream
+
+V4L2_DEC_CMD_STOP made the driver ignore all input that the ESPARSER had not
+taken yet, so the last pictures of a file could be missing. FFmpeg got 135 of 150
+pictures of a 1440p HEVC file, and hung at the end of a 4K one.
+
+Only drain the decoder after the last input was queued. Do that in the ESPARSER
+work: the command must not wait, as the decoder can need the pictures back that
+userspace holds. Also give the last input time to decode before the pictures are
+flushed.
+
+The bottom of the last HEVC picture was still wrong, because its data stayed in
+the input FIFO. Send zeros after it. Also end that data, and the end sequences
+of H.264 and MPEG-1/2, with the start code the ESPARSER looks for.
+
+Tested on the N1 with FFmpeg: all pictures of 7 files match a software decoder.
+
+---
+
+--- a/drivers/staging/media/meson/vdec/codec_hevc.c
++++ b/drivers/staging/media/meson/vdec/codec_hevc.c
+@@ -698,6 +698,18 @@ static void codec_hevc_flush_output(struct amvdec_session *sess)
+ 	hevc->col_frame = NULL;
+ }
+ 
++/*
++ * The end of the last picture stays in the input FIFO until more data follows.
++ * Zeros are allowed there, and do not start another picture.
++ */
++static const u8 eos_sequence[SZ_16K];
++
++static const u8 *codec_hevc_eos_sequence(u32 *len)
++{
++	*len = ARRAY_SIZE(eos_sequence);
++	return eos_sequence;
++}
++
+ /* The decoder can still be running, so keep its interrupt thread out */
+ static void codec_hevc_drain(struct amvdec_session *sess)
+ {
+@@ -1576,5 +1588,6 @@ struct amvdec_codec_ops codec_hevc_ops = {
+ 	.threaded_isr = codec_hevc_threaded_isr,
+ 	.num_pending_bufs = codec_hevc_num_pending_bufs,
+ 	.drain = codec_hevc_drain,
++	.eos_sequence = codec_hevc_eos_sequence,
+ 	.resume = codec_hevc_resume,
+ };
+--- a/drivers/staging/media/meson/vdec/esparser.c
++++ b/drivers/staging/media/meson/vdec/esparser.c
+@@ -265,6 +265,10 @@ int esparser_queue_eos(struct amvdec_core *core, const u8 *data, u32 len)
+ 		return -ENOMEM;
+ 
+ 	memcpy(eos_vaddr, data, len);
++	/* The start code that tells the ESPARSER to stop, see above */
++	memset(eos_vaddr + len, 0, SEARCH_PATTERN_LEN);
++	((u8 *)eos_vaddr)[len + 2] = 0x01;
++	((u8 *)eos_vaddr)[len + 3] = 0xff;
+ 	ret = esparser_write_data(core, eos_paddr, len);
+ 	dma_free_coherent(dev, len + SEARCH_PATTERN_LEN,
+ 			  eos_vaddr, eos_paddr);
+@@ -493,6 +497,10 @@ void esparser_queue_all_src(struct work_struct *work)
+ 		if (esparser_queue(sess, &buf->vb) < 0)
+ 			break;
+ 	}
++
++	if (sess->draining && !READ_ONCE(sess->stopping) &&
++	    !v4l2_m2m_num_src_bufs_ready(sess->m2m_ctx))
++		amvdec_drain(sess);
+ unlock:
+ 	mutex_unlock(&sess->lock);
+ }
+--- a/drivers/staging/media/meson/vdec/vdec.c
++++ b/drivers/staging/media/meson/vdec/vdec.c
+@@ -155,6 +155,28 @@ static void vdec_wait_inactive(struct amvdec_session *sess)
+ 	}
+ }
+ 
++void amvdec_drain(struct amvdec_session *sess)
++{
++	struct amvdec_codec_ops *codec_ops = sess->fmt_out->codec_ops;
++
++	sess->draining = 0;
++	sess->should_stop = 1;
++
++	if (codec_ops->eos_sequence) {
++		u32 len;
++		const u8 *data = codec_ops->eos_sequence(&len);
++
++		esparser_queue_eos(sess->core, data, len);
++	}
++
++	if (codec_ops->drain) {
++		/* The last input was only just queued, give it time to decode */
++		sess->last_irq_jiffies = get_jiffies_64();
++		vdec_wait_inactive(sess);
++		codec_ops->drain(sess);
++	}
++}
++
+ static void vdec_poweroff(struct amvdec_session *sess)
+ {
+ 	struct amvdec_ops *vdec_ops = sess->fmt_out->vdec_ops;
+@@ -393,6 +415,7 @@ static int vdec_start_streaming(struct vb2_queue *q, unsigned int count)
+ 		goto bufs_done;
+ 	}
+ 
++	sess->draining = 0;
+ 	sess->should_stop = 0;
+ 	sess->keyframe_found = 0;
+ 	sess->last_offset = 0;
+@@ -812,7 +835,6 @@ static int
+ vdec_decoder_cmd(struct file *file, void *fh, struct v4l2_decoder_cmd *cmd)
+ {
+ 	struct amvdec_session *sess = file_to_amvdec_session(file);
+-	struct amvdec_codec_ops *codec_ops = sess->fmt_out->codec_ops;
+ 	struct device *dev = sess->core->dev;
+ 	int ret;
+ 
+@@ -824,8 +846,11 @@ vdec_decoder_cmd(struct file *file, void *fh, struct v4l2_decoder_cmd *cmd)
+ 		return 0;
+ 
+ 	if (cmd->cmd == V4L2_DEC_CMD_START) {
++		mutex_lock(&sess->lock);
+ 		v4l2_m2m_clear_state(sess->m2m_ctx);
++		sess->draining = 0;
+ 		sess->should_stop = 0;
++		mutex_unlock(&sess->lock);
+ 		return 0;
+ 	}
+ 
+@@ -835,20 +860,16 @@ vdec_decoder_cmd(struct file *file, void *fh, struct v4l2_decoder_cmd *cmd)
+ 
+ 	dev_dbg(dev, "Received V4L2_DEC_CMD_STOP\n");
+ 
+-	sess->should_stop = 1;
+-
++	/*
++	 * There can be input that was not queued to the ESPARSER yet, and more
++	 * may only fit once userspace has returned pictures. So do not wait for
++	 * it here: the ESPARSER work drains the decoder after the last input.
++	 */
++	mutex_lock(&sess->lock);
+ 	v4l2_m2m_mark_stopped(sess->m2m_ctx);
+-
+-	if (codec_ops->drain) {
+-		vdec_wait_inactive(sess);
+-		codec_ops->drain(sess);
+-	} else if (codec_ops->eos_sequence) {
+-		u32 len;
+-		const u8 *data = codec_ops->eos_sequence(&len);
+-
+-		esparser_queue_eos(sess->core, data, len);
+-		vdec_wait_inactive(sess);
+-	}
++	sess->draining = 1;
++	mutex_unlock(&sess->lock);
++	amvdec_queue_input(sess);
+ 
+ 	return ret;
+ }
+--- a/drivers/staging/media/meson/vdec/vdec.h
++++ b/drivers/staging/media/meson/vdec/vdec.h
+@@ -125,7 +125,7 @@ struct amvdec_ops {
+  * @drain: optional call if the codec has a custom way of draining
+  * @resume: optional call to resume after a resolution change
+  * @eos_sequence: optional call to get an end sequence to send to esparser
+- *		  for flush. Mutually exclusive with @drain.
++ *		  for flush, before @drain if the codec has both.
+  * @isr: mandatory call when the ISR triggers
+  * @threaded_isr: mandatory call for the threaded ISR
+  */
+@@ -207,6 +207,7 @@ enum amvdec_status {
+  * @sequence_cap: capture sequence counter
+  * @sequence_out: output sequence counter
+  * @stopping: set from the teardown of a session until it starts again
++ * @draining: userspace signaled EOS, but there can still be input to queue
+  * @should_stop: flag set if userspace signaled EOS via command
+  *		 or empty buffer
+  * @keyframe_found: flag set once a keyframe has been parsed
+@@ -263,6 +264,7 @@ struct amvdec_session {
+ 	unsigned int streamon_cap, streamon_out;
+ 	unsigned int sequence_cap, sequence_out;
+ 	unsigned int stopping;
++	unsigned int draining;
+ 	unsigned int should_stop;
+ 	unsigned int keyframe_found;
+ 	unsigned int num_dst_bufs;
+@@ -302,4 +304,13 @@ static inline struct amvdec_session *file_to_amvdec_session(struct file *filp)
+ 
+ u32 amvdec_get_output_size(struct amvdec_session *sess);
+ 
++/**
++ * amvdec_drain() - Get the last pictures out of the decoder
++ *
++ * Call with the session lock held, once all input was queued.
++ *
++ * @sess: current session
++ */
++void amvdec_drain(struct amvdec_session *sess);
++
+ #endif

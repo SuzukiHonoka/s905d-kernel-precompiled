@@ -1,0 +1,49 @@
+From: Phicomm N1 Maintainer <starx@localhost>
+Subject: [PATCH] media: meson: vdec: let the CPU cache decoded pictures
+
+The CPU has no cache for the CAPTURE buffers, so reading a decoded picture is
+very slow: about 12 pictures per second in 4K. That limits everything that
+resizes or converts pictures after decoding, but not a player that hands them
+to the display.
+
+Add the module parameter cached_capture for cached MMAP buffers. videobuf2 then
+syncs the cache for every picture, which a player does not need, so it is off by
+default. It applies to the next buffers that are allocated. With it, userspace
+cannot add buffers with VIDIOC_CREATE_BUFS to those of VIDIOC_REQBUFS.
+
+Tested on the N1 with FFmpeg: the pictures are the same. How much faster it makes
+a conversion is not measured yet.
+
+---
+
+--- a/drivers/staging/media/meson/vdec/vdec.c
++++ b/drivers/staging/media/meson/vdec/vdec.c
+@@ -24,6 +24,11 @@
+ #include "esparser.h"
+ #include "vdec_helpers.h"
+ 
++static bool cached_capture;
++module_param(cached_capture, bool, 0644);
++MODULE_PARM_DESC(cached_capture,
++		 "Let the CPU cache decoded pictures. Faster if it reads them, slower if it does not (default: off)");
++
+ struct dummy_buf {
+ 	struct vb2_v4l2_buffer vb;
+ 	struct list_head list;
+@@ -250,6 +255,16 @@ static int vdec_queue_setup(struct vb2_queue *q, unsigned int *num_buffers,
+ 	struct amvdec_session *sess = vb2_get_drv_priv(q);
+ 	u32 output_size = amvdec_get_output_size(sess);
+ 
++	/*
++	 * videobuf2 resets this for every new set of buffers, just before it
++	 * calls us. It then syncs the CPU cache when a buffer is queued, and
++	 * when the picture in it is done.
++	 */
++	if (q->type == V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE &&
++	    !vb2_get_num_buffers(q))
++		q->non_coherent_mem = READ_ONCE(cached_capture) &&
++				      q->memory == VB2_MEMORY_MMAP;
++
+ 	if (*num_planes) {
+ 		switch (q->type) {
+ 		case V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE:

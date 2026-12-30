@@ -12,8 +12,8 @@ the DMA of the VDEC_1 firmware finish before the reset, and keep the interrupt
 off until a new session is complete.
 
 Based on the decoder fixes of s905-hwenc. Tested on the N1 with FFmpeg and Kodi:
-the output is unchanged, and playback works after a player was killed. Decoding
-and encoding at the same time ran for 30 minutes, which hung the box before.
+the output is unchanged, and playback works after a player was killed. It does
+not make decoding and encoding at the same time reliable.
 
 ---
 

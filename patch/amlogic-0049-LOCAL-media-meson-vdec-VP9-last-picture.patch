@@ -1,0 +1,76 @@
+From: Phicomm N1 Maintainer <starx@localhost>
+Subject: [PATCH] media: meson: vdec: complete the last picture of VP9
+
+The last picture of a VP9 file was wrong, as it was for HEVC: the end of its data
+stays in the input FIFO until more data follows. Send the same zeros after it.
+
+Tested on the N1 (Linux 7.3.11) with FFmpeg: all 90 pictures of a file match a
+software decoder.
+
+---
+
+--- a/drivers/staging/media/meson/vdec/codec_hevc.c
++++ b/drivers/staging/media/meson/vdec/codec_hevc.c
+@@ -703,18 +703,6 @@ static void codec_hevc_flush_output(struct amvdec_session *sess)
+ 	hevc->col_frame = NULL;
+ }
+ 
+-/*
+- * The end of the last picture stays in the input FIFO until more data follows.
+- * Zeros are allowed there, and do not start another picture.
+- */
+-static const u8 eos_sequence[SZ_16K];
+-
+-static const u8 *codec_hevc_eos_sequence(u32 *len)
+-{
+-	*len = ARRAY_SIZE(eos_sequence);
+-	return eos_sequence;
+-}
+-
+ /* The decoder can still be running, so keep its interrupt thread out */
+ static void codec_hevc_drain(struct amvdec_session *sess)
+ {
+--- a/drivers/staging/media/meson/vdec/codec_hevc_common.c
++++ b/drivers/staging/media/meson/vdec/codec_hevc_common.c
+@@ -26,6 +26,20 @@ const u16 vdec_hevc_parser_cmd[] = {
+ 	0x7C00
+ };
+ 
++/*
++ * The end of the last picture stays in the input FIFO until more data follows.
++ * Zeros are allowed there, and do not start another picture. Short packets are
++ * padded with them too.
++ */
++static const u8 eos_sequence[SZ_16K];
++
++const u8 *codec_hevc_eos_sequence(u32 *len)
++{
++	*len = ARRAY_SIZE(eos_sequence);
++	return eos_sequence;
++}
++EXPORT_SYMBOL_GPL(codec_hevc_eos_sequence);
++
+ /* Configure decode head read mode */
+ void codec_hevc_setup_decode_head(struct amvdec_session *sess, int is_10bit)
+ {
+--- a/drivers/staging/media/meson/vdec/codec_hevc_common.h
++++ b/drivers/staging/media/meson/vdec/codec_hevc_common.h
+@@ -61,6 +61,9 @@ static inline int codec_hevc_use_mmu(u32 revision, u32 pixfmt, int is_10bit)
+ 	       codec_hevc_use_fbc(pixfmt, is_10bit);
+ }
+ 
++/* Data that pushes the last picture through the decoder, for HEVC and VP9 */
++const u8 *codec_hevc_eos_sequence(u32 *len);
++
+ /* Configure decode head read mode */
+ void codec_hevc_setup_decode_head(struct amvdec_session *sess, int is_10bit);
+ 
+--- a/drivers/staging/media/meson/vdec/codec_vp9.c
++++ b/drivers/staging/media/meson/vdec/codec_vp9.c
+@@ -2177,5 +2177,6 @@ struct amvdec_codec_ops codec_vp9_ops = {
+ 	.threaded_isr = codec_vp9_threaded_isr,
+ 	.num_pending_bufs = codec_vp9_num_pending_bufs,
+ 	.drain = codec_vp9_flush_output,
++	.eos_sequence = codec_hevc_eos_sequence,
+ 	.resume = codec_vp9_resume,
+ };

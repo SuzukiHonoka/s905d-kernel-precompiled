@@ -1,0 +1,125 @@
+From: Phicomm N1 Maintainer <starx@localhost>
+Subject: [PATCH] media: meson: vdec: tell userspace the size of half-size pictures
+
+With hevc_half_scale about 1 in 5 FFmpeg runs returned no pictures or crashed.
+FFmpeg first assumes the size from the file, and there are two ways to miss the
+smaller one:
+
+1. The source changes before FFmpeg reads the CAPTURE format. The format does not
+   change later, so FFmpeg reads the small pictures with the large size. FFmpeg
+   also asks for the size with VIDIOC_S_SELECTION and VIDIOC_G_SELECTION. Answer
+   that, only for half-size pictures.
+
+2. The source changes after that, but before CAPTURE starts. The driver started to
+   decode, FFmpeg handled the event and restarted CAPTURE, and the driver took
+   that for the end of the session. Do not start while userspace has only seen
+   the old size.
+
+Tested on the N1 (Linux 7.3.11) with FFmpeg 8.0.1: 100 of 100 half-size starts were
+right with 1440p, 4K and 4K 10-bit HEVC. With only the first part it was 57 of 60.
+
+---
+
+--- a/drivers/staging/media/meson/vdec/vdec.c
++++ b/drivers/staging/media/meson/vdec/vdec.c
+@@ -395,6 +395,18 @@ static int vdec_start_streaming(struct vb2_queue *q, unsigned int count)
+ 	if (sess->status == STATUS_NEEDS_RESUME &&
+ 	    q->type == V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE &&
+ 	    sess->changed_format) {
++		/*
++		 * Userspace does not know the size of half-size pictures yet.
++		 * It sets up CAPTURE again after the source change event, which
++		 * would end the session if it was running by then.
++		 */
++		if (sess->half_scale && sess->cap_width &&
++		    (sess->cap_width != sess->width ||
++		     sess->cap_height != sess->height)) {
++			sess->changed_format = 0;
++			return 0;
++		}
++
+ 		codec_ops->resume(sess);
+ 		sess->status = STATUS_RUNNING;
+ 		return 0;
+@@ -705,6 +717,8 @@ static int vdec_g_fmt(struct file *file, void *fh, struct v4l2_format *f)
+ 	if (f->type == V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE) {
+ 		pixmp->width = sess->width;
+ 		pixmp->height = sess->height;
++		sess->cap_width = sess->width;
++		sess->cap_height = sess->height;
+ 		pixmp->colorspace = sess->colorspace;
+ 		pixmp->ycbcr_enc = sess->ycbcr_enc;
+ 		pixmp->quantization = sess->quantization;
+@@ -889,6 +903,51 @@ static int vdec_subscribe_event(struct v4l2_fh *fh,
+ 	}
+ }
+ 
++/*
++ * With hevc_half_scale the pictures are smaller than userspace expects from the
++ * file. FFmpeg misses that if the source changes before it sets up CAPTURE,
++ * unless it can ask for the size here. The hardware cannot crop, so any request
++ * returns the whole picture.
++ */
++static int vdec_g_selection(struct file *file, void *fh,
++			    struct v4l2_selection *sel)
++{
++	struct amvdec_session *sess = file_to_amvdec_session(file);
++
++	if (sel->type != V4L2_BUF_TYPE_VIDEO_CAPTURE || !sess->half_scale)
++		return -EINVAL;
++
++	switch (sel->target) {
++	case V4L2_SEL_TGT_CROP:
++	case V4L2_SEL_TGT_CROP_DEFAULT:
++	case V4L2_SEL_TGT_CROP_BOUNDS:
++	case V4L2_SEL_TGT_COMPOSE:
++	case V4L2_SEL_TGT_COMPOSE_DEFAULT:
++	case V4L2_SEL_TGT_COMPOSE_BOUNDS:
++	case V4L2_SEL_TGT_COMPOSE_PADDED:
++		break;
++	default:
++		return -EINVAL;
++	}
++
++	sel->r.left = 0;
++	sel->r.top = 0;
++	sel->r.width = sess->width;
++	sel->r.height = sess->height;
++
++	return 0;
++}
++
++static int vdec_s_selection(struct file *file, void *fh,
++			    struct v4l2_selection *sel)
++{
++	if (sel->target != V4L2_SEL_TGT_CROP &&
++	    sel->target != V4L2_SEL_TGT_COMPOSE)
++		return -EINVAL;
++
++	return vdec_g_selection(file, fh, sel);
++}
++
+ static int vdec_g_pixelaspect(struct file *file, void *fh, int type,
+ 			      struct v4l2_fract *f)
+ {
+@@ -926,6 +985,8 @@ static const struct v4l2_ioctl_ops vdec_ioctl_ops = {
+ 	.vidioc_try_decoder_cmd = v4l2_m2m_ioctl_try_decoder_cmd,
+ 	.vidioc_decoder_cmd = vdec_decoder_cmd,
+ 	.vidioc_g_pixelaspect = vdec_g_pixelaspect,
++	.vidioc_g_selection = vdec_g_selection,
++	.vidioc_s_selection = vdec_s_selection,
+ };
+ 
+ static int m2m_queue_init(void *priv, struct vb2_queue *src_vq,
+--- a/drivers/staging/media/meson/vdec/vdec.h
++++ b/drivers/staging/media/meson/vdec/vdec.h
+@@ -254,6 +254,9 @@ struct amvdec_session {
+ 	u32 colorspace;
+ 	u32 bitdepth;
+ 	bool half_scale;
++	/* What VIDIOC_G_FMT last returned for CAPTURE */
++	u32 cap_width;
++	u32 cap_height;
+ 	u8 ycbcr_enc;
+ 	u8 quantization;
+ 	u8 xfer_func;

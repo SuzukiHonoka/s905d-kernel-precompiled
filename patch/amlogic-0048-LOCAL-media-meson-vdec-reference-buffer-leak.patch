@@ -1,0 +1,83 @@
+From: Phicomm N1 Maintainer <starx@localhost>
+Subject: [PATCH] media: meson: vdec: fix leak of compressed reference buffers
+
+When the picture size of a HEVC or VP9 stream changed, the driver allocated new
+compressed reference buffers and forgot the old ones. When it freed them, it
+calculated their size from the current picture size. After a change from 4K to
+1080p with hevc_half_scale that freed 3 of the 12 MiB of every buffer, and two
+such files cost about 380 MiB of CMA until a reboot. After a change to a larger
+size it would free memory that is not its own.
+
+This also affects 10-bit streams without hevc_half_scale.
+
+Free the old buffers before allocating new ones, and remember their size. Also
+forget hevc_half_scale from an earlier stream when a new one starts.
+
+Tested on the N1 (Linux 7.3.11) with FFmpeg, three times each: files that change
+between 1080p and 4K, in 8 and 10 bit, lose no memory and all pictures are right.
+
+---
+
+--- a/drivers/staging/media/meson/vdec/codec_hevc_common.c
++++ b/drivers/staging/media/meson/vdec/codec_hevc_common.c
+@@ -225,20 +225,11 @@ void codec_hevc_free_fbc_buffers(struct amvdec_session *sess,
+ 				 struct codec_hevc_common *comm)
+ {
+ 	struct device *dev = sess->core->dev;
+-	u32 use_mmu;
+-	u32 am21_size;
+ 	int i;
+ 
+-	use_mmu = codec_hevc_use_mmu(sess->core->platform->revision,
+-				     sess->pixfmt_cap,
+-				sess->bitdepth == 10 ? 1 : 0);
+-
+-	am21_size = amvdec_amfbc_size(sess->half_scale ? sess->width * 2 : sess->width, sess->half_scale ? sess->height * 2 : sess->height,
+-				      sess->bitdepth == 10 ? 1 : 0, use_mmu);
+-
+ 	for (i = 0; i < MAX_REF_PIC_NUM; ++i) {
+ 		if (comm->fbc_buffer_vaddr[i]) {
+-			dma_free_coherent(dev, am21_size,
++			dma_free_coherent(dev, comm->fbc_buffer_size,
+ 					  comm->fbc_buffer_vaddr[i],
+ 					  comm->fbc_buffer_paddr[i]);
+ 			comm->fbc_buffer_vaddr[i] = NULL;
+@@ -272,6 +263,7 @@ static int codec_hevc_alloc_fbc_buffers(struct amvdec_session *sess,
+ 
+ 	am21_size = amvdec_amfbc_size(sess->half_scale ? sess->width * 2 : sess->width, sess->half_scale ? sess->height * 2 : sess->height,
+ 				      is_10bit, use_mmu);
++	comm->fbc_buffer_size = am21_size;
+ 
+ 	for (idx = 0; idx < vb2_get_num_buffers(codec_hevc_cap_queue(sess));
+ 	     ++idx) {
+@@ -308,6 +300,9 @@ int codec_hevc_setup_buffers(struct amvdec_session *sess,
+ 	struct device *dev = core->dev;
+ 	int ret;
+ 
++	/* Called again when the stream changes, with the old buffers around */
++	codec_hevc_free_fbc_buffers(sess, comm);
++
+ 	if (codec_hevc_use_mmu(core->platform->revision,
+ 			       sess->pixfmt_cap, is_10bit)) {
+ 		comm->mmu_map_vaddr = dma_alloc_coherent(dev, MMU_MAP_SIZE,
+--- a/drivers/staging/media/meson/vdec/codec_hevc_common.h
++++ b/drivers/staging/media/meson/vdec/codec_hevc_common.h
+@@ -21,6 +21,8 @@ extern const u16 vdec_hevc_parser_cmd[VDEC_HEVC_PARSER_CMD_LEN];
+ struct codec_hevc_common {
+ 	void      *fbc_buffer_vaddr[MAX_REF_PIC_NUM];
+ 	dma_addr_t fbc_buffer_paddr[MAX_REF_PIC_NUM];
++	/* As allocated: the picture size can change before they are freed */
++	u32        fbc_buffer_size;
+ 
+ 	void      *mmu_header_vaddr[MAX_REF_PIC_NUM];
+ 	dma_addr_t mmu_header_paddr[MAX_REF_PIC_NUM];
+--- a/drivers/staging/media/meson/vdec/vdec.c
++++ b/drivers/staging/media/meson/vdec/vdec.c
+@@ -417,6 +417,7 @@ static int vdec_start_streaming(struct vb2_queue *q, unsigned int count)
+ 
+ 	sess->draining = 0;
+ 	sess->should_stop = 0;
++	sess->half_scale = false;
+ 	sess->keyframe_found = 0;
+ 	sess->last_offset = 0;
+ 	sess->wrap_count = 0;

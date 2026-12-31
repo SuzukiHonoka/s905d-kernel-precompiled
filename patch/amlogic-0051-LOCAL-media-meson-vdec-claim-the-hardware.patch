@@ -1,0 +1,113 @@
+From: Phicomm N1 Maintainer <starx@localhost>
+Subject: [PATCH] media: meson: vdec: do not let two sessions start at once
+
+A session checked that no other one was running, but only registered itself after
+it had powered up and loaded the firmware. Sessions have separate locks, so two
+that started at the same time could both reset and program the hardware. That is
+most likely why the N1 hung when two FFmpeg processes started files together.
+
+Claim the hardware before touching it, and release it once everything is off and
+freed. The second session gets -EBUSY, as when it starts later. Also block the
+ESPARSER work of a session that never started.
+
+Tested on the N1 (Linux 7.3.11): FFmpeg was started twice at the same time, 30
+times. Each time one played all pictures right and the other one was refused.
+
+---
+
+--- a/drivers/staging/media/meson/vdec/vdec.c
++++ b/drivers/staging/media/meson/vdec/vdec.c
+@@ -377,9 +377,10 @@ static int vdec_start_streaming(struct vb2_queue *q, unsigned int count)
+ 	struct amvdec_codec_ops *codec_ops = sess->fmt_out->codec_ops;
+ 	struct amvdec_core *core = sess->core;
+ 	struct vb2_v4l2_buffer *buf;
++	struct amvdec_session *owner = READ_ONCE(core->owner);
+ 	int ret;
+ 
+-	if (core->cur_sess && core->cur_sess != sess) {
++	if (owner && owner != sess) {
+ 		ret = -EBUSY;
+ 		goto bufs_done;
+ 	}
+@@ -417,6 +418,15 @@ static int vdec_start_streaming(struct vb2_queue *q, unsigned int count)
+ 	    sess->status == STATUS_INIT)
+ 		return 0;
+ 
++	/*
++	 * Each session has its own lock, so another one can get here at the same
++	 * time. Only one may touch the hardware.
++	 */
++	if (cmpxchg(&core->owner, NULL, sess)) {
++		ret = -EBUSY;
++		goto bufs_done;
++	}
++
+ 	sess->vififo_size = SIZE_VIFIFO;
+ 	sess->vififo_vaddr =
+ 		dma_alloc_coherent(sess->core->dev, sess->vififo_size,
+@@ -424,7 +434,7 @@ static int vdec_start_streaming(struct vb2_queue *q, unsigned int count)
+ 	if (!sess->vififo_vaddr) {
+ 		dev_err(sess->core->dev, "Failed to request VIFIFO buffer\n");
+ 		ret = -ENOMEM;
+-		goto bufs_done;
++		goto release_core;
+ 	}
+ 
+ 	sess->draining = 0;
+@@ -472,6 +482,9 @@ static int vdec_start_streaming(struct vb2_queue *q, unsigned int count)
+ vififo_free:
+ 	dma_free_coherent(sess->core->dev, sess->vififo_size,
+ 			  sess->vififo_vaddr, sess->vififo_paddr);
++release_core:
++	/* Pairs with cmpxchg() above */
++	smp_store_release(&core->owner, NULL);
+ bufs_done:
+ 	while ((buf = v4l2_m2m_src_buf_remove(sess->m2m_ctx)))
+ 		v4l2_m2m_buf_done(buf, VB2_BUF_STATE_QUEUED);
+@@ -548,6 +561,8 @@ static void vdec_stop_streaming(struct vb2_queue *q)
+ 		WRITE_ONCE(core->cur_sess, NULL);
+ 		sess->status = STATUS_STOPPED;
+ 		enable_irq(core->irq);
++		/* Everything is off and freed, let another session start */
++		smp_store_release(&core->owner, NULL);
+ 	}
+ 
+ 	if (q->type == V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE) {
+@@ -1084,6 +1099,7 @@ static int vdec_open(struct file *file)
+ 	sess->pixelaspect.numerator = 1;
+ 	sess->pixelaspect.denominator = 1;
+ 	sess->src_buffer_size = SZ_1M;
++	sess->stopping = 1;
+ 
+ 	INIT_LIST_HEAD(&sess->timestamps);
+ 	INIT_LIST_HEAD(&sess->bufs_recycle);
+--- a/drivers/staging/media/meson/vdec/vdec.h
++++ b/drivers/staging/media/meson/vdec/vdec.h
+@@ -64,7 +64,9 @@ struct amvdec_session;
+  * @esparser_reset: RESET for the PARSER
+  * @vdev_dec: video device for the decoder
+  * @v4l2_dev: v4l2 device
+- * @cur_sess: current decoding session
++ * @owner: session that may use the hardware, from before power up until after
++ *	   power off
++ * @cur_sess: current decoding session, for the interrupt handlers
+  * @lock: video device lock
+  */
+ struct amvdec_core {
+@@ -90,6 +92,7 @@ struct amvdec_core {
+ 	struct video_device *vdev_dec;
+ 	struct v4l2_device v4l2_dev;
+ 
++	struct amvdec_session *owner;
+ 	struct amvdec_session *cur_sess;
+ 	int irq;
+ 	struct mutex lock;
+@@ -207,7 +210,7 @@ enum amvdec_status {
+  * @streamon_out: stream on flag for output queue
+  * @sequence_cap: capture sequence counter
+  * @sequence_out: output sequence counter
+- * @stopping: set from the teardown of a session until it starts again
++ * @stopping: set while the session does not use the hardware
+  * @draining: userspace signaled EOS, but there can still be input to queue
+  * @should_stop: flag set if userspace signaled EOS via command
+  *		 or empty buffer

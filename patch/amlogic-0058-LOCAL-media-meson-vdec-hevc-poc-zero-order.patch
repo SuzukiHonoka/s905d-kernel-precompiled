@@ -1,0 +1,35 @@
+From: Phicomm N1 Maintainer <starx@localhost>
+Subject: [PATCH] media: meson: vdec: fix order of HEVC pictures around POC 0
+
+All decoded pictures are shown before an IDR picture, but the check was for POC
+0. After a seek to a CRA picture the POCs can start below 0. The picture that
+then got POC 0 was taken for an IDR, and a later one was shown before it.
+
+Check the type of the picture instead. BLA pictures start a new sequence too.
+
+Tested on the N1 (Linux 7.3.11) with a film where two pictures were swapped in
+every run. They are in order now, and 4 other films decode as before.
+
+---
+
+--- a/drivers/staging/media/meson/vdec/codec_hevc.c
++++ b/drivers/staging/media/meson/vdec/codec_hevc.c
+@@ -512,10 +512,16 @@ static void codec_hevc_show_frames(struc
+ {
+ 	struct hevc_frame *tmp, *n;
+ 	struct codec_hevc *hevc = sess->priv;
++	u32 nal_unit_type = hevc->rpm_param.p.m_nalUnitType;
+ 
++	/*
++	 * Everything before an IDR or BLA picture is shown first. POC 0 alone does
++	 * not tell: after a seek to a CRA picture, POCs can start below 0.
++	 */
+ 	while ((tmp = codec_hevc_get_next_ready_frame(hevc))) {
+-		if (hevc->curr_poc &&
+-		    (hevc->frames_num <= tmp->num_reorder_pic))
++		if (!(nal_unit_type >= NAL_UNIT_CODED_SLICE_BLA &&
++		      nal_unit_type <= NAL_UNIT_CODED_SLICE_IDR_N_LP) &&
++		    hevc->frames_num <= tmp->num_reorder_pic)
+ 			break;
+ 
+ 		dev_dbg(sess->core->dev, "DONE frame poc %d; vbuf %u\n",

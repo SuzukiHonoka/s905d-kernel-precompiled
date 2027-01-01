@@ -1,0 +1,122 @@
+From: Phicomm N1 Maintainer <starx@localhost>
+Subject: [PATCH] media: meson: vdec: forget free buffers at a size change
+
+When userspace returns a H.264 picture, its buffer waits in a list until the
+firmware can take it. At a size change 8 to 13 buffers were left in that list,
+and up to two in registers of the firmware. Userspace then frees the buffers, and
+the entries were used for the new buffers with the same index. Such a buffer was
+given back to the firmware while userspace still had it, and the next picture was
+written over it. In 2 of 32 runs of a file with 5 size changes, 5 of 180 pictures
+were lost and one was wrong.
+
+Empty the list when CAPTURE stops and when the firmware gets new buffers, and
+clear the registers.
+
+Tested on the N1 (Linux 7.3.11): 44 of 44 runs of that file are right, and 8 of 8
+runs of one with 47 size changes.
+
+---
+
+--- a/drivers/staging/media/meson/vdec/vdec.c
++++ b/drivers/staging/media/meson/vdec/vdec.c
+@@ -514,16 +514,6 @@ static void vdec_reset_timestamps(struct
+ 	spin_unlock_irqrestore(&sess->ts_spinlock, flags);
+ }
+ 
+-static void vdec_reset_bufs_recycle(struct amvdec_session *sess)
+-{
+-	struct amvdec_buffer *tmp, *n;
+-
+-	list_for_each_entry_safe(tmp, n, &sess->bufs_recycle, list) {
+-		list_del(&tmp->list);
+-		kfree(tmp);
+-	}
+-}
+-
+ static void vdec_stop_streaming(struct vb2_queue *q)
+ {
+ 	struct amvdec_session *sess = vb2_get_drv_priv(q);
+@@ -547,7 +537,7 @@ static void vdec_stop_streaming(struct v
+ 		dma_free_coherent(sess->core->dev, sess->vififo_size,
+ 				  sess->vififo_vaddr, sess->vififo_paddr);
+ 		vdec_reset_timestamps(sess);
+-		vdec_reset_bufs_recycle(sess);
++		amvdec_reset_bufs_recycle(sess);
+ 		kfree(sess->priv);
+ 		sess->priv = NULL;
+ 		WRITE_ONCE(core->cur_sess, NULL);
+@@ -578,6 +568,8 @@ static void vdec_stop_streaming(struct v
+ 		while ((buf = v4l2_m2m_dst_buf_remove(sess->m2m_ctx)))
+ 			v4l2_m2m_buf_done(buf, VB2_BUF_STATE_ERROR);
+ 
++		/* Userspace may free these buffers now */
++		amvdec_reset_bufs_recycle(sess);
+ 		sess->streamon_cap = 0;
+ 	}
+ }
+--- a/drivers/staging/media/meson/vdec/vdec_helpers.c
++++ b/drivers/staging/media/meson/vdec/vdec_helpers.c
+@@ -182,6 +182,19 @@ static int canvas_alloc(struct amvdec_se
+ 	return 0;
+ }
+ 
++void amvdec_reset_bufs_recycle(struct amvdec_session *sess)
++{
++	struct amvdec_buffer *tmp, *n;
++
++	mutex_lock(&sess->bufs_recycle_lock);
++	list_for_each_entry_safe(tmp, n, &sess->bufs_recycle, list) {
++		list_del(&tmp->list);
++		kfree(tmp);
++	}
++	mutex_unlock(&sess->bufs_recycle_lock);
++}
++EXPORT_SYMBOL_GPL(amvdec_reset_bufs_recycle);
++
+ void amvdec_free_canvases(struct amvdec_session *sess)
+ {
+ 	int i;
+@@ -288,6 +301,14 @@ int amvdec_set_canvases(struct amvdec_se
+ 	int i = 0;
+ 	int ret;
+ 
++	/*
++	 * The firmware gets all queued buffers here. If one of them was still
++	 * waiting to be recycled, that would happen once it is decoded and
++	 * userspace has it, and the next picture would overwrite it.
++	 */
++	amvdec_reset_bufs_recycle(sess);
++	sess->fw_bufs = 0;
++
+ 	v4l2_m2m_for_each_dst_buf(sess->m2m_ctx, buf) {
+ 		if (!reg_base[reg_base_cur])
+ 			return -EINVAL;
+--- a/drivers/staging/media/meson/vdec/vdec_helpers.h
++++ b/drivers/staging/media/meson/vdec/vdec_helpers.h
+@@ -10,6 +10,13 @@
+ #include "vdec.h"
+ 
+ /**
++ * amvdec_reset_bufs_recycle() - Forget the buffers that wait to be recycled
++ *
++ * @sess: current session
++ */
++void amvdec_reset_bufs_recycle(struct amvdec_session *sess);
++
++/**
+  * amvdec_free_canvases() - Free the canvases of amvdec_set_canvases()
+  *
+  * @sess: current session
+--- a/drivers/staging/media/meson/vdec/codec_h264.c
++++ b/drivers/staging/media/meson/vdec/codec_h264.c
+@@ -318,6 +318,10 @@ static void codec_h264_resume(struct amv
+ 	h264->old_ref_size = h264->ref_size;
+ 	h264->ref_vaddr = NULL;
+ 
++	/* Nor may the firmware recycle buffers by their old index */
++	amvdec_write_dos(core, AV_SCRATCH_7, 0);
++	amvdec_write_dos(core, AV_SCRATCH_8, 0);
++
+ 	amvdec_set_canvases(sess,
+ 			    (u32[]){ ANC0_CANVAS_ADDR, 0 },
+ 			    (u32[]){ 24, 0 });

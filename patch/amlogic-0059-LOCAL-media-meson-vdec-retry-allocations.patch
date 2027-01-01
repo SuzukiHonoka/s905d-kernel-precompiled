@@ -1,0 +1,313 @@
+From: Phicomm N1 Maintainer <starx@localhost>
+Subject: [PATCH] media: meson: vdec: try memory allocations more than once
+
+4K streams sometimes did not start: "cma: alloc failed, ret: -12", although
+hundreds of MB of the CMA area were free or only held cached files.
+
+These files are moved away when the area is needed. If there is no free memory
+to move them to, for example while much data waits to be written to the disk, the
+allocation fails at once, without trying another part of the area. It usually
+works a moment later, so try again every 50 ms for up to a second.
+
+Tested on the N1 (Linux 7.3.11) with 2 x 24 buffers for 4K while files were read
+and written: some of the requests failed before, none of 34 or more does now, and
+the log shows that the second try was needed 3 times.
+
+---
+
+--- a/drivers/staging/media/meson/vdec/codec_h264.c
++++ b/drivers/staging/media/meson/vdec/codec_h264.c
+@@ -176,14 +176,14 @@ static int codec_h264_start(struct amvde
+ 
+ 	/* Allocate some memory for the H.264 decoder's state */
+ 	h264->workspace_vaddr =
+-		dma_alloc_coherent(core->dev, SIZE_WORKSPACE,
+-				   &h264->workspace_paddr, GFP_KERNEL);
++		amvdec_dma_alloc(core->dev, SIZE_WORKSPACE,
++				   &h264->workspace_paddr);
+ 	if (!h264->workspace_vaddr)
+ 		return -ENOMEM;
+ 
+ 	/* Allocate some memory for the H.264 SEI dump */
+-	h264->sei_vaddr = dma_alloc_coherent(core->dev, SIZE_SEI,
+-					     &h264->sei_paddr, GFP_KERNEL);
++	h264->sei_vaddr = amvdec_dma_alloc(core->dev, SIZE_SEI,
++					     &h264->sei_paddr);
+ 	if (!h264->sei_vaddr)
+ 		return -ENOMEM;
+ 
+@@ -254,9 +254,8 @@ static int codec_h264_load_extended_firm
+ 	if (!h264)
+ 		return -ENOMEM;
+ 
+-	h264->ext_fw_vaddr = dma_alloc_coherent(core->dev, SIZE_EXT_FW,
+-						&h264->ext_fw_paddr,
+-						GFP_KERNEL);
++	h264->ext_fw_vaddr = amvdec_dma_alloc(core->dev, SIZE_EXT_FW,
++						&h264->ext_fw_paddr);
+ 	if (!h264->ext_fw_vaddr) {
+ 		kfree(h264);
+ 		return -ENOMEM;
+@@ -335,8 +334,8 @@ static void codec_h264_resume(struct amv
+ 	mb_total = mb_width * mb_height;
+ 
+ 	h264->ref_size = mb_total * MB_MV_SIZE * h264->max_refs;
+-	h264->ref_vaddr = dma_alloc_coherent(core->dev, h264->ref_size,
+-					     &h264->ref_paddr, GFP_KERNEL);
++	h264->ref_vaddr = amvdec_dma_alloc(core->dev, h264->ref_size,
++					     &h264->ref_paddr);
+ 	if (!h264->ref_vaddr) {
+ 		amvdec_abort(sess);
+ 		return;
+--- a/drivers/staging/media/meson/vdec/codec_hevc.c
++++ b/drivers/staging/media/meson/vdec/codec_hevc.c
+@@ -552,8 +552,8 @@ codec_hevc_setup_workspace(struct amvdec
+ 	dma_addr_t wkaddr;
+ 
+ 	/* Allocate some memory for the HEVC decoder's state */
+-	hevc->workspace_vaddr = dma_alloc_coherent(core->dev, SIZE_WORKSPACE,
+-						   &wkaddr, GFP_KERNEL);
++	hevc->workspace_vaddr = amvdec_dma_alloc(core->dev, SIZE_WORKSPACE,
++						   &wkaddr);
+ 	if (!hevc->workspace_vaddr)
+ 		return -ENOMEM;
+ 
+@@ -669,8 +669,8 @@ static int codec_hevc_start(struct amvde
+ 	amvdec_write_dos(core, HEVC_DECODE_MODE2, 0);
+ 
+ 	/* AUX buffers */
+-	hevc->aux_vaddr = dma_alloc_coherent(core->dev, SIZE_AUX,
+-					     &hevc->aux_paddr, GFP_KERNEL);
++	hevc->aux_vaddr = amvdec_dma_alloc(core->dev, SIZE_AUX,
++					     &hevc->aux_paddr);
+ 	if (!hevc->aux_vaddr) {
+ 		ret = -ENOMEM;
+ 		goto free_hevc;
+--- a/drivers/staging/media/meson/vdec/codec_hevc_common.c
++++ b/drivers/staging/media/meson/vdec/codec_hevc_common.c
+@@ -221,8 +221,8 @@ static int codec_hevc_alloc_mmu_headers(
+ 	for (idx = 0; idx < vb2_get_num_buffers(codec_hevc_cap_queue(sess));
+ 	     ++idx) {
+ 		dma_addr_t paddr;
+-		void *vaddr = dma_alloc_coherent(dev, MMU_COMPRESS_HEADER_SIZE,
+-						 &paddr, GFP_KERNEL);
++		void *vaddr = amvdec_dma_alloc(dev, MMU_COMPRESS_HEADER_SIZE,
++						 &paddr);
+ 		if (!vaddr) {
+ 			codec_hevc_free_mmu_headers(sess, comm);
+ 			return -ENOMEM;
+@@ -283,8 +283,7 @@ static int codec_hevc_alloc_fbc_buffers(
+ 	     ++idx) {
+ 		dma_addr_t paddr;
+ 
+-		void *vaddr = dma_alloc_coherent(dev, am21_size, &paddr,
+-						 GFP_KERNEL);
++		void *vaddr = amvdec_dma_alloc(dev, am21_size, &paddr);
+ 		if (!vaddr) {
+ 			codec_hevc_free_fbc_buffers(sess, comm);
+ 			return -ENOMEM;
+@@ -319,9 +318,8 @@ int codec_hevc_setup_buffers(struct amvd
+ 
+ 	if (codec_hevc_use_mmu(core->platform->revision,
+ 			       sess->pixfmt_cap, is_10bit)) {
+-		comm->mmu_map_vaddr = dma_alloc_coherent(dev, MMU_MAP_SIZE,
+-							 &comm->mmu_map_paddr,
+-							 GFP_KERNEL);
++		comm->mmu_map_vaddr = amvdec_dma_alloc(dev, MMU_MAP_SIZE,
++							 &comm->mmu_map_paddr);
+ 		if (!comm->mmu_map_vaddr)
+ 			return -ENOMEM;
+ 	}
+--- a/drivers/staging/media/meson/vdec/codec_mpeg12.c
++++ b/drivers/staging/media/meson/vdec/codec_mpeg12.c
+@@ -71,9 +71,8 @@ static int codec_mpeg12_start(struct amv
+ 		return -ENOMEM;
+ 
+ 	/* Allocate some memory for the MPEG1/2 decoder's state */
+-	mpeg12->workspace_vaddr = dma_alloc_coherent(core->dev, SIZE_WORKSPACE,
+-						     &mpeg12->workspace_paddr,
+-						     GFP_KERNEL);
++	mpeg12->workspace_vaddr = amvdec_dma_alloc(core->dev, SIZE_WORKSPACE,
++						     &mpeg12->workspace_paddr);
+ 	if (!mpeg12->workspace_vaddr) {
+ 		dev_err(core->dev, "Failed to request MPEG 1/2 Workspace\n");
+ 		ret = -ENOMEM;
+--- a/drivers/staging/media/meson/vdec/codec_vp9.c
++++ b/drivers/staging/media/meson/vdec/codec_vp9.c
+@@ -692,9 +692,8 @@ static int codec_vp9_alloc_workspace(str
+ 				     struct codec_vp9 *vp9)
+ {
+ 	/* Allocate some memory for the VP9 decoder's state */
+-	vp9->workspace_vaddr = dma_alloc_coherent(core->dev, SIZE_WORKSPACE,
+-						  &vp9->workspace_paddr,
+-						  GFP_KERNEL);
++	vp9->workspace_vaddr = amvdec_dma_alloc(core->dev, SIZE_WORKSPACE,
++						  &vp9->workspace_paddr);
+ 	if (!vp9->workspace_vaddr) {
+ 		dev_err(core->dev, "Failed to allocate VP9 Workspace\n");
+ 		return -ENOMEM;
+--- a/drivers/staging/media/meson/vdec/esparser.c
++++ b/drivers/staging/media/meson/vdec/esparser.c
+@@ -259,8 +259,8 @@ int esparser_queue_eos(struct amvdec_cor
+ 	dma_addr_t eos_paddr;
+ 	int ret;
+ 
+-	eos_vaddr = dma_alloc_coherent(dev, len + SEARCH_PATTERN_LEN,
+-				       &eos_paddr, GFP_KERNEL);
++	eos_vaddr = amvdec_dma_alloc(dev, len + SEARCH_PATTERN_LEN,
++				       &eos_paddr);
+ 	if (!eos_vaddr)
+ 		return -ENOMEM;
+ 
+--- a/drivers/staging/media/meson/vdec/vdec.c
++++ b/drivers/staging/media/meson/vdec/vdec.c
+@@ -431,8 +431,8 @@ static int vdec_start_streaming(struct v
+ 
+ 	sess->vififo_size = SIZE_VIFIFO;
+ 	sess->vififo_vaddr =
+-		dma_alloc_coherent(sess->core->dev, sess->vififo_size,
+-				   &sess->vififo_paddr, GFP_KERNEL);
++		amvdec_dma_alloc(sess->core->dev, sess->vififo_size,
++				   &sess->vififo_paddr);
+ 	if (!sess->vififo_vaddr) {
+ 		dev_err(sess->core->dev, "Failed to request VIFIFO buffer\n");
+ 		ret = -ENOMEM;
+@@ -583,6 +583,29 @@ static int vdec_vb2_buf_prepare(struct v
+ 	return 0;
+ }
+ 
++/* vb2_dma_contig_memops, but picture buffers get more than one try */
++static struct vb2_mem_ops vdec_mem_ops;
++
++static void *vdec_alloc_buf(struct vb2_buffer *vb, struct device *dev,
++			    unsigned long size)
++{
++	void *buf = vb2_dma_contig_memops.alloc(vb, dev, size);
++	dma_addr_t paddr;
++	void *vaddr;
++
++	if (!IS_ERR(buf))
++		return buf;
++
++	/* Wait until there is room for a buffer of this size */
++	vaddr = amvdec_dma_alloc(dev, size, &paddr);
++	if (!vaddr)
++		return buf;
++
++	dma_free_coherent(dev, size, vaddr, paddr);
++
++	return vb2_dma_contig_memops.alloc(vb, dev, size);
++}
++
+ static const struct vb2_ops vdec_vb2_ops = {
+ 	.queue_setup = vdec_queue_setup,
+ 	.start_streaming = vdec_start_streaming,
+@@ -999,7 +1022,8 @@ static int m2m_queue_init(void *priv, st
+ 	src_vq->io_modes = VB2_MMAP | VB2_DMABUF;
+ 	src_vq->timestamp_flags = V4L2_BUF_FLAG_TIMESTAMP_COPY;
+ 	src_vq->ops = &vdec_vb2_ops;
+-	src_vq->mem_ops = &vb2_dma_contig_memops;
++	src_vq->mem_ops = &vdec_mem_ops;
++	src_vq->gfp_flags = __GFP_NOWARN;
+ 	src_vq->drv_priv = sess;
+ 	src_vq->buf_struct_size = sizeof(struct dummy_buf);
+ 	src_vq->min_queued_buffers = 1;
+@@ -1013,7 +1037,8 @@ static int m2m_queue_init(void *priv, st
+ 	dst_vq->io_modes = VB2_MMAP | VB2_DMABUF;
+ 	dst_vq->timestamp_flags = V4L2_BUF_FLAG_TIMESTAMP_COPY;
+ 	dst_vq->ops = &vdec_vb2_ops;
+-	dst_vq->mem_ops = &vb2_dma_contig_memops;
++	dst_vq->mem_ops = &vdec_mem_ops;
++	dst_vq->gfp_flags = __GFP_NOWARN;
+ 	dst_vq->drv_priv = sess;
+ 	dst_vq->buf_struct_size = sizeof(struct dummy_buf);
+ 	dst_vq->min_queued_buffers = 1;
+@@ -1211,6 +1236,9 @@ static int vdec_probe(struct platform_de
+ 	core->dev = dev;
+ 	platform_set_drvdata(pdev, core);
+ 
++	vdec_mem_ops = vb2_dma_contig_memops;
++	vdec_mem_ops.alloc = vdec_alloc_buf;
++
+ 	core->dos_base = devm_platform_ioremap_resource_byname(pdev, "dos");
+ 	if (IS_ERR(core->dos_base))
+ 		return PTR_ERR(core->dos_base);
+--- a/drivers/staging/media/meson/vdec/vdec_1.c
++++ b/drivers/staging/media/meson/vdec/vdec_1.c
+@@ -47,8 +47,8 @@ vdec_1_load_firmware(struct amvdec_sessi
+ 		goto release_firmware;
+ 	}
+ 
+-	mc_addr = dma_alloc_coherent(core->dev, MC_SIZE,
+-				     &mc_addr_map, GFP_KERNEL);
++	mc_addr = amvdec_dma_alloc(core->dev, MC_SIZE,
++				     &mc_addr_map);
+ 	if (!mc_addr) {
+ 		ret = -ENOMEM;
+ 		goto release_firmware;
+--- a/drivers/staging/media/meson/vdec/vdec_helpers.c
++++ b/drivers/staging/media/meson/vdec/vdec_helpers.c
+@@ -16,6 +16,33 @@
+ #define NUM_CANVAS_NV12 2
+ #define NUM_CANVAS_YUV420 3
+ 
++#define ALLOC_TRIES	20
++#define ALLOC_WAIT_MS	50
++
++/*
++ * The CMA area also holds cached files and programs, which are moved away when
++ * it is needed. That fails at once if there is no free memory to move them to,
++ * for example because of data that is not written to the disk yet. It usually
++ * works a moment later.
++ */
++void *amvdec_dma_alloc(struct device *dev, size_t size, dma_addr_t *paddr)
++{
++	void *vaddr;
++	int i;
++
++	for (i = 1; i < ALLOC_TRIES; i++) {
++		vaddr = dma_alloc_coherent(dev, size, paddr,
++					   GFP_KERNEL | __GFP_NOWARN);
++		if (vaddr || fatal_signal_pending(current))
++			return vaddr;
++
++		msleep(ALLOC_WAIT_MS);
++	}
++
++	return dma_alloc_coherent(dev, size, paddr, GFP_KERNEL);
++}
++EXPORT_SYMBOL_GPL(amvdec_dma_alloc);
++
+ u32 amvdec_read_dos(struct amvdec_core *core, u32 reg)
+ {
+ 	return readl_relaxed(core->dos_base + reg);
+--- a/drivers/staging/media/meson/vdec/vdec_helpers.h
++++ b/drivers/staging/media/meson/vdec/vdec_helpers.h
+@@ -10,6 +10,15 @@
+ #include "vdec.h"
+ 
+ /**
++ * amvdec_dma_alloc() - dma_alloc_coherent() that tries again for a while
++ *
++ * @dev: device to allocate for
++ * @size: size in bytes
++ * @paddr: gets the DMA address
++ */
++void *amvdec_dma_alloc(struct device *dev, size_t size, dma_addr_t *paddr);
++
++/**
+  * amvdec_reset_bufs_recycle() - Forget the buffers that wait to be recycled
+  *
+  * @sess: current session
+--- a/drivers/staging/media/meson/vdec/vdec_hevc.c
++++ b/drivers/staging/media/meson/vdec/vdec_hevc.c
+@@ -47,8 +47,7 @@ static int vdec_hevc_load_firmware(struc
+ 		goto release_firmware;
+ 	}
+ 
+-	mc_addr = dma_alloc_coherent(core->dev, MC_SIZE, &mc_addr_map,
+-				     GFP_KERNEL);
++	mc_addr = amvdec_dma_alloc(core->dev, MC_SIZE, &mc_addr_map);
+ 	if (!mc_addr) {
+ 		ret = -ENOMEM;
+ 		goto release_firmware;

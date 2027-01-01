@@ -1,0 +1,208 @@
+From: Phicomm N1 Maintainer <starx@localhost>
+Subject: [PATCH] media: meson: vdec: finish the old size on a source change
+
+When the picture size of a HEVC or H.264 stream changed during playback, the
+driver sent the source change event but never returned a last buffer. Userspace
+that waits for it, as V4L2 asks for, got no more pictures: Kodi froze on the last
+picture of the old size. VP9 worked, since it marks its remaining picture.
+
+HEVC also kept pictures of the old size and returned them when CAPTURE was
+stopped, with the new size. They were lost, and a larger new size caused two
+warnings in vb2_set_plane_payload().
+
+Show these pictures before the size changes, then return an empty last buffer. A
+drain that is requested in between waits until the new size is decoded. Before,
+it ran at once and the end of the stream was not drained.
+
+FFmpeg 8.0.1 and 9.0.x without the Raspberry Pi patches still stop at a size
+change: they wait for pictures that their own filters hold.
+
+Tested on the N1 (Linux 7.3.11), together with the next patch, with the Raspberry
+Pi FFmpeg plus two local fixes for its NV12 output: HEVC 8 and 10 bit, H.264 and
+VP9 files with 3 to 5 size changes up to 4K return all pictures right. Kodi
+without a screen shows all sizes of HEVC and H.264 files. Normal playback is
+unchanged.
+
+---
+
+--- a/drivers/staging/media/meson/vdec/vdec.c
++++ b/drivers/staging/media/meson/vdec/vdec.c
+@@ -410,6 +410,8 @@ static int vdec_start_streaming(struct v
+ 
+ 		codec_ops->resume(sess);
+ 		sess->status = STATUS_RUNNING;
++		/* More input fits now, or a drain waited for this */
++		amvdec_queue_input(sess);
+ 		return 0;
+ 	}
+ 
+--- a/drivers/staging/media/meson/vdec/vdec_helpers.c
++++ b/drivers/staging/media/meson/vdec/vdec_helpers.c
+@@ -590,6 +590,14 @@ void amvdec_set_par_from_dar(struct amvd
+ }
+ EXPORT_SYMBOL_GPL(amvdec_set_par_from_dar);
+ 
++bool amvdec_needs_new_bufs(struct amvdec_session *sess, u32 width, u32 height,
++			   u32 dpb_size)
++{
++	return !sess->streamon_cap || sess->width != width ||
++	       sess->height != height || dpb_size > sess->num_dst_bufs;
++}
++EXPORT_SYMBOL_GPL(amvdec_needs_new_bufs);
++
+ void amvdec_src_change(struct amvdec_session *sess, u32 width,
+ 		       u32 height, u32 dpb_size, u32 bitdepth)
+ {
+--- a/drivers/staging/media/meson/vdec/vdec_helpers.h
++++ b/drivers/staging/media/meson/vdec/vdec_helpers.h
+@@ -85,6 +85,20 @@ void amvdec_set_par_from_dar(struct amvd
+ 			     u32 dar_num, u32 dar_den);
+ 
+ /**
++ * amvdec_needs_new_bufs() - Whether userspace has to set up CAPTURE again
++ *
++ * When this is true, show the pictures that are left before calling
++ * amvdec_src_change(): they have the old size.
++ *
++ * @sess: current session
++ * @width: new picture width
++ * @height: new picture height
++ * @dpb_size: new Decoded Picture Buffer size
++ */
++bool amvdec_needs_new_bufs(struct amvdec_session *sess, u32 width, u32 height,
++			   u32 dpb_size);
++
++/**
+  * amvdec_src_change() - Notify new resolution/DPB size to the core
+  *
+  * @sess: current session
+--- a/drivers/staging/media/meson/vdec/codec_hevc.c
++++ b/drivers/staging/media/meson/vdec/codec_hevc.c
+@@ -703,6 +703,25 @@ static void codec_hevc_flush_output(stru
+ 	hevc->col_frame = NULL;
+ }
+ 
++/*
++ * A new size starts with a picture that does not reference older ones. Show
++ * what is left in the old buffers, which userspace is about to free.
++ */
++static void codec_hevc_finish_old_size(struct amvdec_session *sess)
++{
++	struct codec_hevc *hevc = sess->priv;
++	struct hevc_frame *tmp;
++
++	while ((tmp = codec_hevc_get_next_ready_frame(hevc))) {
++		amvdec_dst_buf_done_offset(sess, tmp->vbuf, tmp->offset,
++					   V4L2_FIELD_NONE, false);
++		tmp->show = 0;
++		hevc->frames_num--;
++	}
++
++	codec_hevc_flush_output(sess);
++}
++
+ /* The decoder can still be running, so keep its interrupt thread out */
+ static void codec_hevc_drain(struct amvdec_session *sess)
+ {
+@@ -1560,6 +1579,9 @@ static irqreturn_t codec_hevc_threaded_i
+ 			out_w >>= 1;
+ 			out_h >>= 1;
+ 		}
++		if (amvdec_needs_new_bufs(sess, out_w, out_h, 16))
++			codec_hevc_finish_old_size(sess);
++
+ 		amvdec_src_change(sess, out_w, out_h, 16,
+ 				  hevc->is_10bit ? 10 : 8);
+ 		goto unlock;
+--- a/drivers/staging/media/meson/vdec/codec_vp9.c
++++ b/drivers/staging/media/meson/vdec/codec_vp9.c
+@@ -2132,6 +2132,12 @@ static irqreturn_t codec_vp9_threaded_is
+ 
+ 	codec_vp9_fetch_rpm(sess);
+ 	if (codec_vp9_process_rpm(vp9)) {
++		/* Show the remaining frame while the old size still applies */
++		if (amvdec_needs_new_bufs(sess, vp9->width, vp9->height, 16)) {
++			vp9->cur_frame = NULL;
++			codec_vp9_show_frame(sess);
++		}
++
+ 		/*
+ 		 * If the capture queue already fits, this resumes right away:
+ 		 * codec_vp9_resume() takes the lock and starts this frame.
+@@ -2143,12 +2149,6 @@ static irqreturn_t codec_vp9_threaded_is
+ 		if (sess->status != STATUS_NEEDS_RESUME)
+ 			goto unlock;
+ 
+-		/* No frame is actually processed */
+-		vp9->cur_frame = NULL;
+-
+-		/* Show the remaining frame */
+-		codec_vp9_show_frame(sess);
+-
+ 		/* FIXME: Save refs for resized frame */
+ 		if (vp9->frames_num)
+ 			codec_vp9_save_refs(vp9);
+--- a/drivers/staging/media/meson/vdec/esparser.c
++++ b/drivers/staging/media/meson/vdec/esparser.c
+@@ -445,6 +445,32 @@ esparser_queue(struct amvdec_session *se
+ }
+ 
+ /*
++ * Userspace may only set up CAPTURE again once it has got all pictures of the
++ * old size. Tell it with an empty last buffer. Returns false if there is no
++ * buffer for that yet.
++ */
++static bool esparser_end_old_size(struct amvdec_session *sess)
++{
++	struct vb2_v4l2_buffer *vbuf = v4l2_m2m_dst_buf_remove(sess->m2m_ctx);
++	unsigned int i;
++
++	if (!vbuf)
++		return false;
++
++	for (i = 0; i < vbuf->vb2_buf.num_planes; i++)
++		vb2_set_plane_payload(&vbuf->vb2_buf, i, 0);
++
++	vbuf->vb2_buf.timestamp = 0;
++	vbuf->field = V4L2_FIELD_NONE;
++	vbuf->sequence = sess->sequence_cap;
++	vbuf->flags = V4L2_BUF_FLAG_LAST;
++	sess->sequence_cap = 0;
++	v4l2_m2m_buf_done(vbuf, VB2_BUF_STATE_DONE);
++
++	return true;
++}
++
++/*
+  * After a seek, CAPTURE does not start before userspace has returned all its
+  * buffers, but a player keeps the last picture on the screen until there is a
+  * new one. Return an empty last buffer, so that it handles the source change
+@@ -460,9 +486,17 @@ static void esparser_signal_src_change(s
+ 	if (!sess->signal_src_change)
+ 		return;
+ 
++	if (sess->status == STATUS_NEEDS_RESUME && vb2_is_streaming(vq) &&
++	    vb2_start_streaming_called(vq)) {
++		/* This work runs again when userspace returns a buffer */
++		if (esparser_end_old_size(sess))
++			sess->signal_src_change = 0;
++		return;
++	}
++
+ 	sess->signal_src_change = 0;
+ 	if (sess->status != STATUS_NEEDS_RESUME || !vb2_is_streaming(vq) ||
+-	    vb2_start_streaming_called(vq) || list_empty(&vq->queued_list))
++	    list_empty(&vq->queued_list))
+ 		return;
+ 
+ 	vb = list_first_entry(&vq->queued_list, struct vb2_buffer, queued_entry);
+@@ -498,7 +532,9 @@ void esparser_queue_all_src(struct work_
+ 			break;
+ 	}
+ 
++	/* During a source change the decoder waits for buffers, so drain later */
+ 	if (sess->draining && !READ_ONCE(sess->stopping) &&
++	    sess->status != STATUS_NEEDS_RESUME &&
+ 	    !v4l2_m2m_num_src_bufs_ready(sess->m2m_ctx))
+ 		amvdec_drain(sess);
+ unlock:

@@ -1,0 +1,79 @@
+From: Phicomm N1 Maintainer <starx@localhost>
+Subject: [PATCH] media: meson: vdec: free the old H.264 references later
+
+The patch before this one frees the H.264 reference buffer when the size changes.
+But the hardware writes its last motion vectors only when it decodes the next
+picture, so they ended up in memory that could already belong to something else:
+up to 536 bytes per size change, seen in files in the page cache.
+
+Keep the old buffer until the next size change or the end, when the hardware is
+done with it.
+
+Found and tested on the N1 (Linux 7.3.11) with a driver that holds back freed
+buffers and looks for changes: 38 of 343 were written to before, all of them this
+one, and 0 of 414 after. HEVC, VP9 and files with one size were not affected.
+
+---
+
+--- a/drivers/staging/media/meson/vdec/codec_h264.c
++++ b/drivers/staging/media/meson/vdec/codec_h264.c
+@@ -136,6 +136,11 @@ struct codec_h264 {
+ 	dma_addr_t ref_paddr;
+ 	u32	   ref_size;
+ 
++	/* The one of the size before, see codec_h264_resume() */
++	void      *old_ref_vaddr;
++	dma_addr_t old_ref_paddr;
++	u32	   old_ref_size;
++
+ 	/* Buffer for parsed SEI data */
+ 	void      *sei_vaddr;
+ 	dma_addr_t sei_paddr;
+@@ -200,6 +205,16 @@ static int codec_h264_start(struct amvde
+ 	return 0;
+ }
+ 
++static void codec_h264_free_old_ref(struct amvdec_session *sess)
++{
++	struct codec_h264 *h264 = sess->priv;
++
++	if (h264->old_ref_vaddr)
++		dma_free_coherent(sess->core->dev, h264->old_ref_size,
++				  h264->old_ref_vaddr, h264->old_ref_paddr);
++	h264->old_ref_vaddr = NULL;
++}
++
+ static int codec_h264_stop(struct amvdec_session *sess)
+ {
+ 	struct codec_h264 *h264 = sess->priv;
+@@ -217,6 +232,8 @@ static int codec_h264_stop(struct amvdec
+ 		dma_free_coherent(core->dev, h264->ref_size,
+ 				  h264->ref_vaddr, h264->ref_paddr);
+ 
++	codec_h264_free_old_ref(sess);
++
+ 	if (h264->sei_vaddr)
+ 		dma_free_coherent(core->dev, SIZE_SEI,
+ 				  h264->sei_vaddr, h264->sei_paddr);
+@@ -290,11 +307,16 @@ static void codec_h264_resume(struct amv
+ 
+ 	/* After a source change these are still there for the old size */
+ 	amvdec_free_canvases(sess);
+-	if (h264->ref_vaddr) {
+-		dma_free_coherent(core->dev, h264->ref_size,
+-				  h264->ref_vaddr, h264->ref_paddr);
+-		h264->ref_vaddr = NULL;
+-	}
++
++	/*
++	 * The hardware writes the last MVs of the old size only when it decodes
++	 * the next picture. So keep that buffer until the next source change.
++	 */
++	codec_h264_free_old_ref(sess);
++	h264->old_ref_vaddr = h264->ref_vaddr;
++	h264->old_ref_paddr = h264->ref_paddr;
++	h264->old_ref_size = h264->ref_size;
++	h264->ref_vaddr = NULL;
+ 
+ 	amvdec_set_canvases(sess,
+ 			    (u32[]){ ANC0_CANVAS_ADDR, 0 },

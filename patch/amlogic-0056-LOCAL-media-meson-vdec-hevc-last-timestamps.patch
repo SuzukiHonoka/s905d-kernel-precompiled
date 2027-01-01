@@ -1,0 +1,69 @@
+From: Phicomm N1 Maintainer <starx@localhost>
+Subject: [PATCH] media: meson: vdec: fix timestamps of the last HEVC pictures
+
+When a HEVC stream ended, the last pictures got the timestamps in the order in
+which they were decoded, not shown. With B-frames the last two were swapped, and
+FFmpeg dropped one of them when it converted the file.
+
+Look up the timestamp of each picture, as for all others. The separate function
+for a size change did that already and is not needed anymore.
+
+Tested on the N1 (Linux 7.3.11): a file with B-frames and 3 size changes has 300
+right timestamps, also with hevc_half_scale, and 3 of 3 conversions have all 300
+pictures. Before it was always 299. Other files decode as before.
+
+---
+
+--- a/drivers/staging/media/meson/vdec/codec_hevc.c
++++ b/drivers/staging/media/meson/vdec/codec_hevc.c
+@@ -689,7 +689,9 @@ static void codec_hevc_flush_output(stru
+ 	struct hevc_frame *tmp, *n;
+ 
+ 	while ((tmp = codec_hevc_get_next_ready_frame(hevc))) {
+-		amvdec_dst_buf_done(sess, tmp->vbuf, V4L2_FIELD_NONE);
++		/* They are in display order, the timestamps are not */
++		amvdec_dst_buf_done_offset(sess, tmp->vbuf, tmp->offset,
++					   V4L2_FIELD_NONE, false);
+ 		tmp->show = 0;
+ 		hevc->frames_num--;
+ 	}
+@@ -703,25 +705,6 @@ static void codec_hevc_flush_output(stru
+ 	hevc->col_frame = NULL;
+ }
+ 
+-/*
+- * A new size starts with a picture that does not reference older ones. Show
+- * what is left in the old buffers, which userspace is about to free.
+- */
+-static void codec_hevc_finish_old_size(struct amvdec_session *sess)
+-{
+-	struct codec_hevc *hevc = sess->priv;
+-	struct hevc_frame *tmp;
+-
+-	while ((tmp = codec_hevc_get_next_ready_frame(hevc))) {
+-		amvdec_dst_buf_done_offset(sess, tmp->vbuf, tmp->offset,
+-					   V4L2_FIELD_NONE, false);
+-		tmp->show = 0;
+-		hevc->frames_num--;
+-	}
+-
+-	codec_hevc_flush_output(sess);
+-}
+-
+ /* The decoder can still be running, so keep its interrupt thread out */
+ static void codec_hevc_drain(struct amvdec_session *sess)
+ {
+@@ -1580,7 +1563,12 @@ static irqreturn_t codec_hevc_threaded_i
+ 			out_h >>= 1;
+ 		}
+ 		if (amvdec_needs_new_bufs(sess, out_w, out_h, 16))
+-			codec_hevc_finish_old_size(sess);
++			/*
++			 * The new size starts without references to older
++			 * pictures. Show what is left in the old buffers,
++			 * which userspace is about to free.
++			 */
++			codec_hevc_flush_output(sess);
+ 
+ 		amvdec_src_change(sess, out_w, out_h, 16,
+ 				  hevc->is_10bit ? 10 : 8);

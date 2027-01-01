@@ -1,0 +1,96 @@
+From: Phicomm N1 Maintainer <starx@localhost>
+Subject: [PATCH] media: meson: vdec: free the H.264 buffers of the old size
+
+Every size change of a H.264 stream allocated new canvases and a new reference
+buffer, and forgot the old reference buffer. The canvases were only freed at the
+end, so they ran out after a few changes ("Reached max number of canvas") and
+pictures came out wrong.
+
+Free both before setting up the new size. The decoder is stopped at that point.
+
+Tested on the N1 (Linux 7.3.11): a file with 5 size changes returns all 180
+pictures right, three times in a row. Before it was 83.
+
+---
+
+--- a/drivers/staging/media/meson/vdec/vdec.c
++++ b/drivers/staging/media/meson/vdec/vdec.c
+@@ -501,16 +501,6 @@ bufs_done:
+ 	return ret;
+ }
+ 
+-static void vdec_free_canvas(struct amvdec_session *sess)
+-{
+-	int i;
+-
+-	for (i = 0; i < sess->canvas_num; ++i)
+-		meson_canvas_free(sess->core->canvas, sess->canvas_alloc[i]);
+-
+-	sess->canvas_num = 0;
+-}
+-
+ static void vdec_reset_timestamps(struct amvdec_session *sess)
+ {
+ 	struct amvdec_timestamp *tmp, *n;
+@@ -553,7 +543,7 @@ static void vdec_stop_streaming(struct v
+ 			kthread_stop(sess->recycle_thread);
+ 
+ 		vdec_poweroff(sess);
+-		vdec_free_canvas(sess);
++		amvdec_free_canvases(sess);
+ 		dma_free_coherent(sess->core->dev, sess->vififo_size,
+ 				  sess->vififo_vaddr, sess->vififo_paddr);
+ 		vdec_reset_timestamps(sess);
+--- a/drivers/staging/media/meson/vdec/vdec_helpers.c
++++ b/drivers/staging/media/meson/vdec/vdec_helpers.c
+@@ -182,6 +182,17 @@ static int canvas_alloc(struct amvdec_se
+ 	return 0;
+ }
+ 
++void amvdec_free_canvases(struct amvdec_session *sess)
++{
++	int i;
++
++	for (i = 0; i < sess->canvas_num; ++i)
++		meson_canvas_free(sess->core->canvas, sess->canvas_alloc[i]);
++
++	sess->canvas_num = 0;
++}
++EXPORT_SYMBOL_GPL(amvdec_free_canvases);
++
+ static int set_canvas_yuv420m(struct amvdec_session *sess,
+ 			      struct vb2_buffer *vb, u32 width,
+ 			      u32 height, u32 reg)
+--- a/drivers/staging/media/meson/vdec/vdec_helpers.h
++++ b/drivers/staging/media/meson/vdec/vdec_helpers.h
+@@ -10,6 +10,13 @@
+ #include "vdec.h"
+ 
+ /**
++ * amvdec_free_canvases() - Free the canvases of amvdec_set_canvases()
++ *
++ * @sess: current session
++ */
++void amvdec_free_canvases(struct amvdec_session *sess);
++
++/**
+  * amvdec_set_canvases() - Map VB2 buffers to canvases
+  *
+  * @sess: current session
+--- a/drivers/staging/media/meson/vdec/codec_h264.c
++++ b/drivers/staging/media/meson/vdec/codec_h264.c
+@@ -288,6 +288,14 @@ static void codec_h264_resume(struct amv
+ 	struct codec_h264 *h264 = sess->priv;
+ 	u32 mb_width, mb_height, mb_total;
+ 
++	/* After a source change these are still there for the old size */
++	amvdec_free_canvases(sess);
++	if (h264->ref_vaddr) {
++		dma_free_coherent(core->dev, h264->ref_size,
++				  h264->ref_vaddr, h264->ref_paddr);
++		h264->ref_vaddr = NULL;
++	}
++
+ 	amvdec_set_canvases(sess,
+ 			    (u32[]){ ANC0_CANVAS_ADDR, 0 },
+ 			    (u32[]){ 24, 0 });

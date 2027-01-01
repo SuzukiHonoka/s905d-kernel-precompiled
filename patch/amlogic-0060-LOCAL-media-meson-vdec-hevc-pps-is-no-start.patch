@@ -1,0 +1,37 @@
+From: Phicomm N1 Maintainer <starx@localhost>
+Subject: [PATCH] media: meson: vdec: do not start HEVC with only a PPS
+
+The HEVC firmware stops if it gets pictures before the first SPS, so they are
+skipped. A PPS counted as a header too, but UHD Blu-rays have one in front of
+every picture. After a seek in a .m2ts file there was no picture at all.
+
+Wait for a VPS, SPS or IRAP picture.
+
+Tested on the N1 (Linux 7.3.11) with a UHD Blu-ray stream: it never started after
+a seek, now 4 of 4 positions work.
+
+---
+
+--- a/drivers/staging/media/meson/vdec/esparser.c
++++ b/drivers/staging/media/meson/vdec/esparser.c
+@@ -299,7 +299,10 @@ static u32 esparser_get_offset(struct am
+ 	return offset;
+ }
+ 
+-/* Whether there is a parameter set or an IRAP picture in this packet */
++/*
++ * Whether decoding can start with this packet: it has a VPS, SPS or IRAP picture.
++ * A PPS is not enough, UHD Blu-rays have one in front of other pictures too.
++ */
+ static bool esparser_hevc_has_headers(struct vb2_buffer *vb, u32 payload_size)
+ {
+ 	const u8 *p = vb2_plane_vaddr(vb, 0);
+@@ -315,7 +318,7 @@ static bool esparser_hevc_has_headers(st
+ 			continue;
+ 
+ 		type = (p[i + 3] >> 1) & 0x3f;
+-		if ((type >= 16 && type <= 21) || (type >= 32 && type <= 34))
++		if ((type >= 16 && type <= 21) || type == 32 || type == 33)
+ 			return true;
+ 	}
+ 

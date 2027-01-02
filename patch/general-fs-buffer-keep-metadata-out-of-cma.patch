@@ -1,0 +1,36 @@
+From: Phicomm N1 Maintainer <starx@localhost>
+Subject: [PATCH] fs/buffer: keep filesystem metadata out of CMA
+
+ext4 asks for movable pages for its metadata, so these can end up in the CMA
+area. Once such a block is changed, jbd2 holds its buffer until it has been
+written back. buffer_migrate_folio_norefs() refuses to move it for that time, and
+CMA cannot allocate anything across this page.
+
+On the N1 a 4K film needs sixteen blocks of 15 MB. It sometimes did not start for
+about 20 seconds after other programs had written files, although enough memory
+was free. Creating 12000 files made up to 6 of 46 such blocks unusable, for 14 to
+35 seconds.
+
+So allocate these pages as not movable, which also keeps them out of CMA.
+
+Tested on the N1 (Linux 7.3.11): all 46 blocks stay usable. Right after writing
+12000 files, the film did not start in 3 of 10 tries before and in none of 10 now.
+
+---
+
+--- a/fs/buffer.c
++++ b/fs/buffer.c
+@@ -875,6 +875,13 @@
+ 	struct buffer_head *bh;
+ 	sector_t end_block = 0;
+ 
++	/*
++	 * The journal holds on to the buffers of changed metadata until it is
++	 * written back. Such a folio cannot be migrated for that time, and
++	 * would block large allocations from a CMA area.
++	 */
++	gfp &= ~__GFP_MOVABLE;
++
+ 	folio = __filemap_get_folio(mapping, index,
+ 			FGP_LOCK | FGP_ACCESSED | FGP_CREAT, gfp);
+ 	if (IS_ERR(folio))

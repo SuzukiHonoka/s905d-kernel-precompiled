@@ -1,0 +1,446 @@
+From: Phicomm N1 Maintainer <starx@localhost>
+Subject: [PATCH] media: meson: vdec: keep the memory during a seek
+
+After a seek in a 4K 10-bit HEVC film, the picture sometimes stayed frozen:
+"Aborting decoding session!". A seek stops and starts the decoder, which freed
+about 290 MB and allocated it again, sixteen 15 MB blocks among it. Userspace
+allocates new CAPTURE buffers in between and still holds a few old ones. These
+split the gaps, until no block of 15 MB was left although 122 MB were free.
+
+Keep the VIFIFO, the workspaces and the reference buffers when the decoder
+stops, and use them again for the same size. They are freed if the picture size
+changes, if other memory is needed, and when a device file is closed.
+
+Also allow only eight OUTPUT buffers if they are 4 MB or larger. FFmpeg asks for
+sixteen of 6 MB each for 4K, which took 92 MB for no benefit.
+
+Tested on the N1 (Linux 7.3.11) in Kodi, 4K 10-bit HEVC, with 64, 80 and 96 MB of
+the CMA area taken by another program: the picture was lost after 26 of 36 seeks
+before and after none of 36 now. A seek takes 1.4 s instead of 1.8 s.
+
+An allocation can still fail if the filesystem holds pages in the CMA area.
+
+---
+
+--- a/drivers/staging/media/meson/vdec/codec_h264.c
++++ b/drivers/staging/media/meson/vdec/codec_h264.c
+@@ -176,8 +176,8 @@
+ 
+ 	/* Allocate some memory for the H.264 decoder's state */
+ 	h264->workspace_vaddr =
+-		amvdec_dma_alloc(core->dev, SIZE_WORKSPACE,
+-				   &h264->workspace_paddr);
++		amvdec_mem_get(core, SIZE_WORKSPACE, &h264->workspace_paddr,
++			       true);
+ 	if (!h264->workspace_vaddr)
+ 		return -ENOMEM;
+ 
+@@ -210,8 +210,8 @@
+ 	struct codec_h264 *h264 = sess->priv;
+ 
+ 	if (h264->old_ref_vaddr)
+-		dma_free_coherent(sess->core->dev, h264->old_ref_size,
+-				  h264->old_ref_vaddr, h264->old_ref_paddr);
++		amvdec_mem_put(sess->core, h264->old_ref_size,
++			       h264->old_ref_vaddr, h264->old_ref_paddr);
+ 	h264->old_ref_vaddr = NULL;
+ }
+ 
+@@ -225,12 +225,12 @@
+ 				  h264->ext_fw_vaddr, h264->ext_fw_paddr);
+ 
+ 	if (h264->workspace_vaddr)
+-		dma_free_coherent(core->dev, SIZE_WORKSPACE,
+-				  h264->workspace_vaddr, h264->workspace_paddr);
++		amvdec_mem_put(core, SIZE_WORKSPACE, h264->workspace_vaddr,
++			       h264->workspace_paddr);
+ 
+ 	if (h264->ref_vaddr)
+-		dma_free_coherent(core->dev, h264->ref_size,
+-				  h264->ref_vaddr, h264->ref_paddr);
++		amvdec_mem_put(core, h264->ref_size, h264->ref_vaddr,
++			       h264->ref_paddr);
+ 
+ 	codec_h264_free_old_ref(sess);
+ 
+@@ -334,8 +334,8 @@
+ 	mb_total = mb_width * mb_height;
+ 
+ 	h264->ref_size = mb_total * MB_MV_SIZE * h264->max_refs;
+-	h264->ref_vaddr = amvdec_dma_alloc(core->dev, h264->ref_size,
+-					     &h264->ref_paddr);
++	h264->ref_vaddr = amvdec_mem_get(core, h264->ref_size, &h264->ref_paddr,
++					 true);
+ 	if (!h264->ref_vaddr) {
+ 		amvdec_abort(sess);
+ 		return;
+--- a/drivers/staging/media/meson/vdec/codec_hevc.c
++++ b/drivers/staging/media/meson/vdec/codec_hevc.c
+@@ -552,8 +552,8 @@
+ 	dma_addr_t wkaddr;
+ 
+ 	/* Allocate some memory for the HEVC decoder's state */
+-	hevc->workspace_vaddr = amvdec_dma_alloc(core->dev, SIZE_WORKSPACE,
+-						   &wkaddr);
++	hevc->workspace_vaddr = amvdec_mem_get(core, SIZE_WORKSPACE, &wkaddr,
++					       true);
+ 	if (!hevc->workspace_vaddr)
+ 		return -ENOMEM;
+ 
+@@ -730,9 +730,8 @@
+ 	codec_hevc_flush_output(sess);
+ 
+ 	if (hevc->workspace_vaddr)
+-		dma_free_coherent(core->dev, SIZE_WORKSPACE,
+-				  hevc->workspace_vaddr,
+-				  hevc->workspace_paddr);
++		amvdec_mem_put(core, SIZE_WORKSPACE, hevc->workspace_vaddr,
++			       hevc->workspace_paddr);
+ 
+ 	if (hevc->aux_vaddr)
+ 		dma_free_coherent(core->dev, SIZE_AUX,
+--- a/drivers/staging/media/meson/vdec/codec_hevc_common.c
++++ b/drivers/staging/media/meson/vdec/codec_hevc_common.c
+@@ -243,9 +243,9 @@
+ 
+ 	for (i = 0; i < MAX_REF_PIC_NUM; ++i) {
+ 		if (comm->fbc_buffer_vaddr[i]) {
+-			dma_free_coherent(dev, comm->fbc_buffer_size,
+-					  comm->fbc_buffer_vaddr[i],
+-					  comm->fbc_buffer_paddr[i]);
++			amvdec_mem_put(sess->core, comm->fbc_buffer_size,
++				       comm->fbc_buffer_vaddr[i],
++				       comm->fbc_buffer_paddr[i]);
+ 			comm->fbc_buffer_vaddr[i] = NULL;
+ 		}
+ 	}
+@@ -264,7 +264,6 @@
+ static int codec_hevc_alloc_fbc_buffers(struct amvdec_session *sess,
+ 					struct codec_hevc_common *comm)
+ {
+-	struct device *dev = sess->core->dev;
+ 	u32 idx;
+ 	u32 use_mmu;
+ 	u32 am21_size;
+@@ -283,7 +282,8 @@
+ 	     ++idx) {
+ 		dma_addr_t paddr;
+ 
+-		void *vaddr = amvdec_dma_alloc(dev, am21_size, &paddr);
++		void *vaddr = amvdec_mem_get(sess->core, am21_size, &paddr,
++					     false);
+ 		if (!vaddr) {
+ 			codec_hevc_free_fbc_buffers(sess, comm);
+ 			return -ENOMEM;
+--- a/drivers/staging/media/meson/vdec/codec_vp9.c
++++ b/drivers/staging/media/meson/vdec/codec_vp9.c
+@@ -692,8 +692,8 @@
+ 				     struct codec_vp9 *vp9)
+ {
+ 	/* Allocate some memory for the VP9 decoder's state */
+-	vp9->workspace_vaddr = amvdec_dma_alloc(core->dev, SIZE_WORKSPACE,
+-						  &vp9->workspace_paddr);
++	vp9->workspace_vaddr = amvdec_mem_get(core, SIZE_WORKSPACE,
++					      &vp9->workspace_paddr, true);
+ 	if (!vp9->workspace_vaddr) {
+ 		dev_err(core->dev, "Failed to allocate VP9 Workspace\n");
+ 		return -ENOMEM;
+@@ -837,9 +837,8 @@
+ 
+ 	mutex_lock(&vp9->lock);
+ 	if (vp9->workspace_vaddr)
+-		dma_free_coherent(core->dev, SIZE_WORKSPACE,
+-				  vp9->workspace_vaddr,
+-				  vp9->workspace_paddr);
++		amvdec_mem_put(core, SIZE_WORKSPACE, vp9->workspace_vaddr,
++			       vp9->workspace_paddr);
+ 
+ 	codec_hevc_free_fbc_buffers(sess, &vp9->common);
+ 	mutex_unlock(&vp9->lock);
+--- a/drivers/staging/media/meson/vdec/vdec.c
++++ b/drivers/staging/media/meson/vdec/vdec.c
+@@ -38,6 +38,10 @@
+ /* 16 MiB for parsed bitstream swap exchange */
+ #define SIZE_VIFIFO SZ_16M
+ 
++/* Input is copied to the VIFIFO soon, so large OUTPUT buffers need not be many */
++#define LARGE_SRC_BUF	SZ_4M
++#define MAX_LARGE_SRC_BUFS	8
++
+ static u32 get_output_size(u32 width, u32 height)
+ {
+ 	return ALIGN(ALIGN(width, 32) * ALIGN(height, 32), SZ_64K);
+@@ -332,6 +336,8 @@
+ 	case V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE:
+ 		sizes[0] = sess->src_buffer_size;
+ 		*num_planes = 1;
++		if (sizes[0] >= LARGE_SRC_BUF)
++			*num_buffers = min(*num_buffers, MAX_LARGE_SRC_BUFS);
+ 		break;
+ 	case V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE:
+ 		switch (sess->pixfmt_cap) {
+@@ -440,8 +446,8 @@
+ 
+ 	sess->vififo_size = SIZE_VIFIFO;
+ 	sess->vififo_vaddr =
+-		amvdec_dma_alloc(sess->core->dev, sess->vififo_size,
+-				   &sess->vififo_paddr);
++		amvdec_mem_get(core, sess->vififo_size, &sess->vififo_paddr,
++			       true);
+ 	if (!sess->vififo_vaddr) {
+ 		dev_err(sess->core->dev, "Failed to request VIFIFO buffer\n");
+ 		ret = -ENOMEM;
+@@ -492,8 +498,8 @@
+ 	return 0;
+ 
+ vififo_free:
+-	dma_free_coherent(sess->core->dev, sess->vififo_size,
+-			  sess->vififo_vaddr, sess->vififo_paddr);
++	amvdec_mem_put(core, sess->vififo_size, sess->vififo_vaddr,
++		       sess->vififo_paddr);
+ release_core:
+ 	/* Pairs with cmpxchg() above */
+ 	smp_store_release(&core->owner, NULL);
+@@ -544,8 +550,8 @@
+ 
+ 		vdec_poweroff(sess);
+ 		amvdec_free_canvases(sess);
+-		dma_free_coherent(sess->core->dev, sess->vififo_size,
+-				  sess->vififo_vaddr, sess->vififo_paddr);
++		amvdec_mem_put(core, sess->vififo_size, sess->vififo_vaddr,
++			       sess->vififo_paddr);
+ 		vdec_reset_timestamps(sess);
+ 		amvdec_reset_bufs_recycle(sess);
+ 		kfree(sess->priv);
+@@ -605,8 +611,16 @@
+ 	if (!IS_ERR(buf))
+ 		return buf;
+ 
+-	/* Wait until there is room for a buffer of this size */
++	/*
++	 * Wait until there is room for a buffer of this size. After a seek,
++	 * userspace gives back the last pictures a moment later. Only then take
++	 * the memory that the decoder would need again itself.
++	 */
+ 	vaddr = amvdec_dma_alloc(dev, size, &paddr);
++	if (!vaddr) {
++		amvdec_mem_trim(dev_get_drvdata(dev));
++		vaddr = amvdec_dma_alloc(dev, size, &paddr);
++	}
+ 	if (!vaddr)
+ 		return buf;
+ 
+@@ -1187,6 +1201,7 @@
+ static int vdec_close(struct file *file)
+ {
+ 	struct amvdec_session *sess = file_to_amvdec_session(file);
++	struct amvdec_core *core = sess->core;
+ 
+ 	/*
+ 	 * The ESPARSER work uses the queues and the session. Wait for it before
+@@ -1211,6 +1226,8 @@
+ 
+ 	kfree(sess);
+ 
++	amvdec_mem_trim(core);
++
+ 	return 0;
+ }
+ 
+@@ -1284,6 +1301,7 @@
+ 		return -ENOMEM;
+ 
+ 	core->dev = dev;
++	mutex_init(&core->mem_lock);
+ 	platform_set_drvdata(pdev, core);
+ 
+ 	vdec_mem_ops = vb2_dma_contig_memops;
+--- a/drivers/staging/media/meson/vdec/vdec.h
++++ b/drivers/staging/media/meson/vdec/vdec.h
+@@ -70,6 +70,23 @@
+  * @cur_sess: current decoding session, for the interrupt handlers
+  * @lock: video device lock
+  */
++#define AMVDEC_MAX_MEM	32
++
++/**
++ * struct amvdec_mem - memory of the decoder, kept while it is stopped
++ *
++ * @vaddr: virtual address, NULL if this entry is empty
++ * @paddr: DMA address
++ * @size: size in bytes
++ * @used: in use by the running session
++ */
++struct amvdec_mem {
++	void *vaddr;
++	dma_addr_t paddr;
++	size_t size;
++	bool used;
++};
++
+ struct amvdec_core {
+ 	void __iomem *dos_base;
+ 	void __iomem *esparser_base;
+@@ -97,6 +114,10 @@
+ 	struct amvdec_session *cur_sess;
+ 	int irq;
+ 	struct mutex lock;
++
++	/* Protects mem */
++	struct mutex mem_lock;
++	struct amvdec_mem mem[AMVDEC_MAX_MEM];
+ };
+ 
+ /**
+--- a/drivers/staging/media/meson/vdec/vdec_helpers.c
++++ b/drivers/staging/media/meson/vdec/vdec_helpers.c
+@@ -43,6 +43,95 @@
+ }
+ EXPORT_SYMBOL_GPL(amvdec_dma_alloc);
+ 
++void amvdec_mem_trim(struct amvdec_core *core)
++{
++	int i;
++
++	mutex_lock(&core->mem_lock);
++	for (i = 0; i < AMVDEC_MAX_MEM; i++) {
++		struct amvdec_mem *mem = &core->mem[i];
++
++		if (!mem->vaddr || mem->used)
++			continue;
++
++		dma_free_coherent(core->dev, mem->size, mem->vaddr, mem->paddr);
++		mem->vaddr = NULL;
++	}
++	mutex_unlock(&core->mem_lock);
++}
++EXPORT_SYMBOL_GPL(amvdec_mem_trim);
++
++void *amvdec_mem_get(struct amvdec_core *core, size_t size, dma_addr_t *paddr,
++		     bool zero)
++{
++	void *vaddr = NULL;
++	int i;
++
++	mutex_lock(&core->mem_lock);
++	for (i = 0; i < AMVDEC_MAX_MEM; i++) {
++		struct amvdec_mem *mem = &core->mem[i];
++
++		if (mem->vaddr && !mem->used && mem->size == size) {
++			mem->used = true;
++			vaddr = mem->vaddr;
++			*paddr = mem->paddr;
++			break;
++		}
++	}
++	mutex_unlock(&core->mem_lock);
++
++	if (vaddr) {
++		if (zero)
++			memset(vaddr, 0, size);
++		return vaddr;
++	}
++
++	/* What is left is for something else, and may be in the way */
++	amvdec_mem_trim(core);
++
++	vaddr = amvdec_dma_alloc(core->dev, size, paddr);
++	if (!vaddr)
++		return NULL;
++
++	/* Without a free entry, amvdec_mem_put() frees it directly */
++	mutex_lock(&core->mem_lock);
++	for (i = 0; i < AMVDEC_MAX_MEM; i++) {
++		struct amvdec_mem *mem = &core->mem[i];
++
++		if (mem->vaddr)
++			continue;
++
++		mem->vaddr = vaddr;
++		mem->paddr = *paddr;
++		mem->size = size;
++		mem->used = true;
++		break;
++	}
++	mutex_unlock(&core->mem_lock);
++
++	return vaddr;
++}
++EXPORT_SYMBOL_GPL(amvdec_mem_get);
++
++void amvdec_mem_put(struct amvdec_core *core, size_t size, void *vaddr,
++		    dma_addr_t paddr)
++{
++	int i;
++
++	mutex_lock(&core->mem_lock);
++	for (i = 0; i < AMVDEC_MAX_MEM; i++) {
++		if (core->mem[i].vaddr == vaddr) {
++			core->mem[i].used = false;
++			break;
++		}
++	}
++	mutex_unlock(&core->mem_lock);
++
++	if (i == AMVDEC_MAX_MEM)
++		dma_free_coherent(core->dev, size, vaddr, paddr);
++}
++EXPORT_SYMBOL_GPL(amvdec_mem_put);
++
+ u32 amvdec_read_dos(struct amvdec_core *core, u32 reg)
+ {
+ 	return readl_relaxed(core->dos_base + reg);
+@@ -699,6 +788,11 @@
+ 
+ 	v4l2_ctrl_s_ctrl(sess->ctrl_min_buf_capture, dpb_size);
+ 
++	/* Make room, the new pictures need blocks of another size */
++	if (sess->width != width || sess->height != height ||
++	    sess->bitdepth != bitdepth)
++		amvdec_mem_trim(sess->core);
++
+ 	sess->bitdepth = bitdepth;
+ 
+ 	/*
+--- a/drivers/staging/media/meson/vdec/vdec_helpers.h
++++ b/drivers/staging/media/meson/vdec/vdec_helpers.h
+@@ -19,6 +19,39 @@
+ void *amvdec_dma_alloc(struct device *dev, size_t size, dma_addr_t *paddr);
+ 
+ /**
++ * amvdec_mem_get() - Get memory for the decoder
++ *
++ * A seek stops and starts the decoder. Userspace allocates new CAPTURE buffers
++ * at that time, which can split the gaps that large blocks leave behind. So
++ * amvdec_mem_put() keeps them, and this function hands them out again.
++ *
++ * @core: the decoder
++ * @size: size in bytes
++ * @paddr: gets the DMA address
++ * @zero: clear the memory if it was used before
++ */
++void *amvdec_mem_get(struct amvdec_core *core, size_t size, dma_addr_t *paddr,
++		     bool zero);
++
++/**
++ * amvdec_mem_put() - Give back memory from amvdec_mem_get()
++ *
++ * @core: the decoder
++ * @size: size in bytes
++ * @vaddr: virtual address
++ * @paddr: DMA address
++ */
++void amvdec_mem_put(struct amvdec_core *core, size_t size, void *vaddr,
++		    dma_addr_t paddr);
++
++/**
++ * amvdec_mem_trim() - Free all memory that amvdec_mem_put() has kept
++ *
++ * @core: the decoder
++ */
++void amvdec_mem_trim(struct amvdec_core *core);
++
++/**
+  * amvdec_reset_bufs_recycle() - Forget the buffers that wait to be recycled
+  *
+  * @sess: current session

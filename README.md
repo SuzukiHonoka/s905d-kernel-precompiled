@@ -20,7 +20,32 @@
 
 从 5.15.189 开始，本内核已支持 VP9、H.264/H.265 视频解码，支持桌面环境使用，感谢相关 patch 的贡献者们。
 
-7.3.11 起还支持 VC-1（Advanced Profile，1080p，常见于早期蓝光）硬件解码，但需要自行准备 Amlogic 固件 `/lib/firmware/meson/vdec/gxl_vc1.bin`（本仓库及 linux-firmware 均不包含）；没有该文件时仍由 CPU 解码。
+N1（S905D / GXL）在 7.3.11 上的硬件解码情况：
+
+| 格式 | 硬件解码 | 固件 |
+| --- | --- | --- |
+| H.265 8/10bit、VP9 8/10bit | 支持，最高 4K | `linux-firmware` 已包含 |
+| H.264 8bit | 支持，最高 4K，含隔行 | `linux-firmware` 已包含 |
+| H.264 10bit | 不支持，请使用 CPU 解码 | - |
+| VC-1 Advanced Profile | 支持，最高 1080p；隔行未测试 | 需自行下载，见下文 |
+| MPEG-1/2 | 驱动中已禁用，由 CPU 解码 | - |
+| MPEG-4、H.263、MJPEG、WMV3 | 驱动未实现，由 CPU 解码 | - |
+
+### VC-1 固件下载
+
+VC-1（常见于早期蓝光）需要 Amlogic 固件 `gxl_vc1.bin`。该固件未注明许可证，因此本仓库及 `linux-firmware` 均不包含，请自行决定是否下载使用。没有该文件时驱动不会提供 VC-1，仍由 CPU 解码。
+
+固件位于 Google 公开的 [Amlogic media_modules 源码](https://nest-open-source.googlesource.com/manifest_repos/media_modules/+/173d50af7c83516ae00c013b754c4c7841427c23/firmware/) 的 `video_ucode.bin` 中。以下命令下载该文件，取出 `gxl_vc1.bin`，校验后安装：
+
+```bash
+curl -fL 'https://nest-open-source.googlesource.com/manifest_repos/media_modules/+/173d50af7c83516ae00c013b754c4c7841427c23/firmware/video_ucode.bin?format=TEXT' | base64 -d > video_ucode.bin
+tail -c +126977 video_ucode.bin | head -c 16384 > gxl_vc1.bin
+echo '56cc697e1ca5e874123876cad583487999b5ce0fcb83719aff7d4261fff73dc2  gxl_vc1.bin' | sha256sum -c && sudo install -D -m 644 gxl_vc1.bin /lib/firmware/meson/vdec/gxl_vc1.bin
+```
+
+- 必须显示 `gxl_vc1.bin: OK` 才会安装；安装后重启播放器即可，无需重启系统。
+- 其他来源（例如 CoreELEC 当前版本）的 `gxl_vc1.bin` 内容不同，未经测试。
+- 用 `v4l2-ctl -d /dev/video0 --list-formats-out` 确认，列表中应出现 `VC1G`（设备编号可能不同）。
 
 ## Linux Kernel 跨版本的安装注意事项
 

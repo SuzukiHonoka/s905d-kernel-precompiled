@@ -1,0 +1,60 @@
+From: Phicomm N1 Maintainer <starx@localhost>
+Subject: [PATCH] media: meson: vdec: list the supported H.264 profiles
+
+VDEC_1 only decodes H.264 with 8 bits. For High 10 the firmware returns garbage
+and reports no error, so players showed a broken picture.
+
+Add the standard control V4L2_CID_MPEG_VIDEO_H264_PROFILE without the profiles
+that can have more than 8 bits or more than 4:2:0. Userspace can ask for it and
+decode these streams on the CPU. The FFmpeg that Kodi uses does that already.
+
+Tested on the N1 (Linux 7.3.11): High 10, High 10 Intra and High 4:2:2 are
+refused, 8-bit H.264 up to 4K, interlaced H.264 and VP9 decode as before.
+
+---
+
+--- a/drivers/staging/media/meson/vdec/vdec.c
++++ b/drivers/staging/media/meson/vdec/vdec.c
+@@ -1056,12 +1056,26 @@
+ 	return vb2_queue_init(dst_vq);
+ }
+ 
++/*
++ * H.264 profiles with more than 8 bits or more than 4:2:0. The firmware returns
++ * garbage for these and reports no error, so tell userspace not to use them.
++ */
++#define VDEC_H264_UNSUPPORTED_PROFILES \
++	(BIT(V4L2_MPEG_VIDEO_H264_PROFILE_HIGH_10) | \
++	 BIT(V4L2_MPEG_VIDEO_H264_PROFILE_HIGH_422) | \
++	 BIT(V4L2_MPEG_VIDEO_H264_PROFILE_HIGH_444_PREDICTIVE) | \
++	 BIT(V4L2_MPEG_VIDEO_H264_PROFILE_HIGH_10_INTRA) | \
++	 BIT(V4L2_MPEG_VIDEO_H264_PROFILE_HIGH_422_INTRA) | \
++	 BIT(V4L2_MPEG_VIDEO_H264_PROFILE_HIGH_444_INTRA) | \
++	 BIT(V4L2_MPEG_VIDEO_H264_PROFILE_CAVLC_444_INTRA))
++
+ static int vdec_init_ctrls(struct amvdec_session *sess)
+ {
+ 	struct v4l2_ctrl_handler *ctrl_handler = &sess->ctrl_handler;
++	struct v4l2_ctrl *profile;
+ 	int ret;
+ 
+-	ret = v4l2_ctrl_handler_init(ctrl_handler, 1);
++	ret = v4l2_ctrl_handler_init(ctrl_handler, 2);
+ 	if (ret)
+ 		return ret;
+ 
+@@ -1070,6 +1084,14 @@
+ 				  V4L2_CID_MIN_BUFFERS_FOR_CAPTURE, 1, 32, 1,
+ 				  1);
+ 
++	profile = v4l2_ctrl_new_std_menu(ctrl_handler, NULL,
++					 V4L2_CID_MPEG_VIDEO_H264_PROFILE,
++					 V4L2_MPEG_VIDEO_H264_PROFILE_CONSTRAINED_HIGH,
++					 VDEC_H264_UNSUPPORTED_PROFILES,
++					 V4L2_MPEG_VIDEO_H264_PROFILE_HIGH);
++	if (profile)
++		profile->flags |= V4L2_CTRL_FLAG_READ_ONLY;
++
+ 	ret = ctrl_handler->error;
+ 	if (ret) {
+ 		v4l2_ctrl_handler_free(ctrl_handler);

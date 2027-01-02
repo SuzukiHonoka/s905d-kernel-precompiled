@@ -1,0 +1,777 @@
+From: Phicomm N1 Maintainer <starx@localhost>
+Subject: [PATCH] media: meson: vdec: add VC-1 decoding
+
+VDEC_1 on GXL can decode VC-1 Advanced Profile, as used on Blu-rays, up to
+1080p. A Cortex-A53 only reaches about 15 pictures per second with these.
+
+The register layout comes from the Amlogic vendor driver (vvc1.c).
+
+The firmware only knows four pictures, too few for userspace, which keeps some
+of them. So point the canvases of a picture to another CAPTURE buffer once
+nothing refers to it anymore, before the firmware gets it back.
+
+The firmware does not tell the size before the first picture, so read it from
+the sequence header. It also misses the start of the stream if that is already in
+the FIFO when it starts, so hold the input back until CAPTURE is set up.
+
+This needs meson/vdec/gxl_vc1.bin, 16384 bytes, which is not in linux-firmware.
+Amlogic ships it inside video_ucode.bin. Without the file the driver does not offer
+VC-1, so userspace decodes it on the CPU as before.
+
+Tested on the N1 (Linux 7.3.11) with two Blu-rays: same checksums as the CPU
+decoder for 698 pictures, 124 pictures per second, playback and seeking in Kodi.
+Interlaced streams are not tested. Simple and Main Profile (WMV3) are not
+supported, and neither is a size change in the middle of a stream.
+
+---
+
+--- /dev/null
++++ b/drivers/staging/media/meson/vdec/codec_vc1.c
+@@ -0,0 +1,447 @@
++// SPDX-License-Identifier: GPL-2.0+
++/*
++ * VC-1 Advanced Profile decoding on VDEC_1.
++ *
++ * The register layout follows the Amlogic vendor driver (vvc1.c),
++ * Copyright (C) 2015 Amlogic, Inc.
++ */
++
++#include <linux/bitfield.h>
++#include <linux/dma-mapping.h>
++#include <linux/soc/amlogic/meson-canvas.h>
++#include <media/v4l2-mem2mem.h>
++#include <media/videobuf2-dma-contig.h>
++
++#include "codec_vc1.h"
++#include "dos_regs.h"
++#include "vdec_helpers.h"
++
++#define SIZE_WORKSPACE		SZ_2M
++/* Address the firmware was linked for, it adds the offset in MREG_MEM_OFFSET */
++#define WORKSPACE_LINK_ADDR	0x01f00000
++
++#define MREG_CANVAS_0		AV_SCRATCH_0
++#define MREG_IS_ADVANCED	AV_SCRATCH_4
++#define MREG_SOS_COUNT		AV_SCRATCH_7
++#define MREG_BUFFERIN		AV_SCRATCH_8
++#define MREG_BUFFEROUT		AV_SCRATCH_9
++	#define BUFFEROUT_IDX		GENMASK(2, 0)
++	#define BUFFEROUT_TYPE		GENMASK(5, 3)
++	#define BUFFEROUT_BFF		BIT(6)
++	#define BUFFEROUT_INTERLACED	BIT(7)
++#define MREG_FRAME_OFFSET	AV_SCRATCH_C
++#define MREG_MEM_OFFSET		AV_SCRATCH_F
++#define MREG_PIC_WIDTH		AV_SCRATCH_J
++#define MREG_PIC_HEIGHT		AV_SCRATCH_K
++
++#define PIC_TYPE_I	0
++#define PIC_TYPE_B	2
++
++/* The firmware knows exactly this many pictures */
++#define NUM_SLOTS	4
++#define NO_VB2		(-1)
++/* What the firmware holds, and some for userspace */
++#define MIN_CAPTURE_BUFS	8
++
++/*
++ * Four pictures are too few for userspace, which keeps some of them. So each
++ * firmware slot gets another CAPTURE buffer as soon as nothing refers to the
++ * picture in it anymore: the canvases of the slot are pointed to the new buffer
++ * before the slot is given back.
++ */
++struct codec_vc1_slot {
++	u8 canvas[2];
++	/* CAPTURE buffer behind the canvases, or NO_VB2 for the spare buffer */
++	int vb2_idx;
++	void *spare_vaddr;
++	dma_addr_t spare_paddr;
++};
++
++struct codec_vc1 {
++	void *workspace_vaddr;
++	dma_addr_t workspace_paddr;
++
++	struct mutex lock; /* slots and pending */
++	struct codec_vc1_slot slots[NUM_SLOTS];
++	/* Slots to give back to the firmware */
++	unsigned long pending;
++	/* Slot of the last I or P picture that was output, or -1 */
++	int last_anchor;
++	bool intra_seen;
++	u32 spare_size;
++};
++
++/*
++ * The firmware only returns an I or P picture once it has decoded the next one,
++ * and that needs the start of yet another picture. So end with two empty P
++ * pictures. Zeros are allowed between start codes. Shorter packets can stay in
++ * the input FIFO.
++ */
++static const u8 eos_sequence[SZ_16K] = {
++	[0]	= 0x00, 0x00, 0x01, 0x0D,
++	[SZ_4K]	= 0x00, 0x00, 0x01, 0x0D,
++};
++
++static const u8 *codec_vc1_eos_sequence(u32 *len)
++{
++	*len = ARRAY_SIZE(eos_sequence);
++	return eos_sequence;
++}
++
++static void codec_vc1_config_slot(struct amvdec_session *sess,
++				  struct codec_vc1_slot *slot,
++				  dma_addr_t luma, dma_addr_t chroma)
++{
++	struct amvdec_core *core = sess->core;
++	u32 width = ALIGN(sess->width, 32);
++	u32 height = ALIGN(sess->height, 32);
++
++	meson_canvas_config(core->canvas, slot->canvas[0], luma, width, height,
++			    MESON_CANVAS_WRAP_NONE, MESON_CANVAS_BLKMODE_LINEAR,
++			    MESON_CANVAS_ENDIAN_SWAP64);
++	meson_canvas_config(core->canvas, slot->canvas[1], chroma, width,
++			    height / 2, MESON_CANVAS_WRAP_NONE,
++			    MESON_CANVAS_BLKMODE_LINEAR,
++			    MESON_CANVAS_ENDIAN_SWAP64);
++}
++
++/* Point a slot to a queued CAPTURE buffer that no other slot uses */
++static bool codec_vc1_fill_slot(struct amvdec_session *sess,
++				struct codec_vc1 *vc1, int idx)
++{
++	struct v4l2_m2m_queue_ctx *q = &sess->m2m_ctx->cap_q_ctx;
++	struct v4l2_m2m_buffer *buf;
++	struct vb2_buffer *found = NULL;
++	unsigned long flags;
++	int i;
++
++	spin_lock_irqsave(&q->rdy_spinlock, flags);
++	list_for_each_entry(buf, &q->rdy_queue, list) {
++		struct vb2_buffer *vb = &buf->vb.vb2_buf;
++
++		for (i = 0; i < NUM_SLOTS; i++)
++			if (i != idx && vc1->slots[i].vb2_idx == (int)vb->index)
++				break;
++		if (i == NUM_SLOTS) {
++			found = vb;
++			break;
++		}
++	}
++	spin_unlock_irqrestore(&q->rdy_spinlock, flags);
++
++	if (!found)
++		return false;
++
++	vc1->slots[idx].vb2_idx = found->index;
++	sess->fw_idx_to_vb2_idx[idx] = found->index;
++	codec_vc1_config_slot(sess, &vc1->slots[idx],
++			      vb2_dma_contig_plane_dma_addr(found, 0),
++			      vb2_dma_contig_plane_dma_addr(found, 1));
++	return true;
++}
++
++/* Called regularly, and after every picture */
++static void codec_vc1_refill(struct amvdec_session *sess)
++{
++	struct codec_vc1 *vc1 = sess->priv;
++	struct amvdec_core *core = sess->core;
++	int idx;
++
++	mutex_lock(&vc1->lock);
++	for_each_set_bit(idx, &vc1->pending, NUM_SLOTS) {
++		if (amvdec_read_dos(core, MREG_BUFFERIN))
++			break;
++		if (!codec_vc1_fill_slot(sess, vc1, idx))
++			break;
++
++		/* The canvases have to be in place first */
++		wmb();
++		amvdec_write_dos(core, MREG_BUFFERIN, ~BIT(idx));
++		clear_bit(idx, &vc1->pending);
++	}
++	mutex_unlock(&vc1->lock);
++}
++
++static void codec_vc1_free(struct amvdec_core *core, struct codec_vc1 *vc1)
++{
++	int i;
++
++	for (i = 0; i < NUM_SLOTS; i++)
++		if (vc1->slots[i].spare_vaddr)
++			dma_free_coherent(core->dev, vc1->spare_size,
++					  vc1->slots[i].spare_vaddr,
++					  vc1->slots[i].spare_paddr);
++	if (vc1->workspace_vaddr)
++		dma_free_coherent(core->dev, SIZE_WORKSPACE,
++				  vc1->workspace_vaddr, vc1->workspace_paddr);
++}
++
++static int codec_vc1_init_slots(struct amvdec_session *sess,
++				struct codec_vc1 *vc1)
++{
++	struct amvdec_core *core = sess->core;
++	u32 luma_size = ALIGN(sess->width, 32) * ALIGN(sess->height, 32);
++	int i, j, ret;
++
++	vc1->spare_size = PAGE_ALIGN(luma_size + luma_size / 2);
++	for (i = 0; i < NUM_SLOTS; i++)
++		vc1->slots[i].vb2_idx = NO_VB2;
++
++	for (i = 0; i < NUM_SLOTS; i++) {
++		struct codec_vc1_slot *slot = &vc1->slots[i];
++
++		for (j = 0; j < 2; j++) {
++			ret = meson_canvas_alloc(core->canvas,
++						 &slot->canvas[j]);
++			if (ret)
++				return ret;
++			/* Freed by amvdec_free_canvases() */
++			sess->canvas_alloc[sess->canvas_num++] = slot->canvas[j];
++		}
++
++		/*
++		 * The firmware considers all slots free from the start, but
++		 * after a seek userspace can still have most buffers.
++		 */
++		if (!codec_vc1_fill_slot(sess, vc1, i)) {
++			slot->spare_vaddr = amvdec_dma_alloc(core->dev,
++							     vc1->spare_size,
++							     &slot->spare_paddr);
++			if (!slot->spare_vaddr)
++				return -ENOMEM;
++			codec_vc1_config_slot(sess, slot, slot->spare_paddr,
++					      slot->spare_paddr + luma_size);
++		}
++
++		amvdec_write_dos(core, MREG_CANVAS_0 + i * 4,
++				 (slot->canvas[1] << 16) |
++				 (slot->canvas[1] << 8) | slot->canvas[0]);
++	}
++	sess->num_fw_bufs = NUM_SLOTS;
++
++	return 0;
++}
++
++static int codec_vc1_start(struct amvdec_session *sess)
++{
++	struct amvdec_core *core = sess->core;
++	struct codec_vc1 *vc1;
++	int ret;
++
++	vc1 = kzalloc_obj(*vc1);
++	if (!vc1)
++		return -ENOMEM;
++
++	mutex_init(&vc1->lock);
++	vc1->last_anchor = -1;
++	vc1->workspace_vaddr = amvdec_dma_alloc(core->dev, SIZE_WORKSPACE,
++						&vc1->workspace_paddr);
++	if (!vc1->workspace_vaddr) {
++		ret = -ENOMEM;
++		goto free_vc1;
++	}
++
++	/* Same reset as the vendor driver */
++	amvdec_write_dos(core, DOS_SW_RESET0, BIT(7) | BIT(6) | BIT(4));
++	amvdec_write_dos(core, DOS_SW_RESET0, 0);
++	amvdec_read_dos(core, DOS_SW_RESET0);
++	amvdec_write_dos(core, DOS_SW_RESET0, BIT(7) | BIT(6) | BIT(4));
++	amvdec_write_dos(core, DOS_SW_RESET0, 0);
++	amvdec_write_dos(core, DOS_SW_RESET0, BIT(9) | BIT(8));
++	amvdec_write_dos(core, DOS_SW_RESET0, 0);
++
++	amvdec_write_dos(core, POWER_CTL_VLD, BIT(4));
++
++	amvdec_write_dos(core, MREG_IS_ADVANCED, 1);
++	amvdec_write_dos(core, MREG_MEM_OFFSET,
++			 lower_32_bits(vc1->workspace_paddr) -
++			 WORKSPACE_LINK_ADDR);
++	amvdec_write_dos(core, PSCALE_CTRL, 0);
++	amvdec_write_dos(core, MREG_SOS_COUNT, 0);
++	amvdec_write_dos(core, MREG_BUFFERIN, 0);
++	amvdec_write_dos(core, MREG_BUFFEROUT, 0);
++	amvdec_clear_dos_bits(core, MDEC_PIC_DC_CTRL, BIT(16));
++
++	sess->keyframe_found = 1;
++	sess->priv = vc1;
++
++	return 0;
++
++free_vc1:
++	kfree(vc1);
++
++	return ret;
++}
++
++static int codec_vc1_stop(struct amvdec_session *sess)
++{
++	codec_vc1_free(sess->core, sess->priv);
++
++	return 0;
++}
++
++/* The size is known and CAPTURE is set up for it */
++static void codec_vc1_resume(struct amvdec_session *sess)
++{
++	struct amvdec_core *core = sess->core;
++
++	if (sess->num_fw_bufs)
++		return;
++
++	if (codec_vc1_init_slots(sess, sess->priv)) {
++		amvdec_abort(sess);
++		return;
++	}
++
++	/* The canvases have to be in place first */
++	wmb();
++	amvdec_write_dos(core, MPSR, 1);
++}
++
++#define SC_SEQUENCE	0x0F
++#define SC_FRAME	0x0D
++#define PROFILE_ADVANCED	3
++
++/*
++ * The firmware only tells the picture size together with a picture, when it is
++ * too late to allocate buffers. So read it from the sequence header in the
++ * input.
++ *
++ * The firmware misses the start of the stream if it is already in the FIFO when
++ * the firmware starts, so hold the input back until then.
++ *
++ * Returns 0 to decode this packet, -EAGAIN to try again later, or -ENODATA if it
++ * cannot be decoded because there was no sequence header yet.
++ */
++int codec_vc1_check_input(struct amvdec_session *sess, const u8 *data, u32 len)
++{
++	u8 hdr[5];
++	u32 i, j, zeros = 0, width, height;
++
++	if (sess->headers_queued && !sess->num_fw_bufs)
++		return -EAGAIN;
++	if (!data)
++		return sess->headers_queued ? 0 : -ENODATA;
++
++	for (i = 0; i + 4 < len; i++) {
++		if (data[i] || data[i + 1] || data[i + 2] != 1)
++			continue;
++		if (data[i + 3] == SC_FRAME)
++			return sess->headers_queued ? 0 : -ENODATA;
++		if (data[i + 3] == SC_SEQUENCE)
++			break;
++	}
++
++	/* Without the emulation prevention bytes */
++	for (i += 4, j = 0; i < len && j < sizeof(hdr); i++) {
++		if (zeros == 2 && data[i] == 3) {
++			zeros = 0;
++			continue;
++		}
++		zeros = data[i] ? 0 : zeros + 1;
++		hdr[j++] = data[i];
++	}
++	if (j < sizeof(hdr) || hdr[0] >> 6 != PROFILE_ADVANCED)
++		return sess->headers_queued ? 0 : -ENODATA;
++
++	width = ((hdr[2] << 4 | hdr[3] >> 4) + 1) * 2;
++	height = ((hdr[3] & 0xf) << 8 | hdr[4]) * 2 + 2;
++
++	if (width > sess->fmt_out->max_width ||
++	    height > sess->fmt_out->max_height ||
++	    (sess->headers_queued &&
++	     (width != sess->width || height != sess->height))) {
++		/* The buffers are too small for these pictures */
++		dev_err(sess->core->dev, "Unsupported VC-1 size %ux%u\n",
++			width, height);
++		sess->headers_queued = 0;
++		amvdec_abort(sess);
++		return -ENODATA;
++	}
++
++	if (!sess->headers_queued) {
++		sess->headers_queued = 1;
++		/* This can start the firmware at once */
++		amvdec_src_change(sess, width, height, MIN_CAPTURE_BUFS, 8);
++	}
++
++	return sess->num_fw_bufs ? 0 : -EAGAIN;
++}
++
++static irqreturn_t codec_vc1_threaded_isr(struct amvdec_session *sess)
++{
++	struct amvdec_core *core = sess->core;
++	struct codec_vc1 *vc1 = sess->priv;
++	u32 field = V4L2_FIELD_NONE;
++	u32 reg, offset, type;
++	int idx;
++
++	amvdec_write_dos(core, ASSIST_MBOX1_CLR_REG, 1);
++	reg = amvdec_read_dos(core, MREG_BUFFEROUT);
++	if (!reg)
++		return IRQ_HANDLED;
++
++	idx = ((reg & BUFFEROUT_IDX) - 1) & (NUM_SLOTS - 1);
++	type = FIELD_GET(BUFFEROUT_TYPE, reg);
++	offset = amvdec_read_dos(core, MREG_FRAME_OFFSET);
++	/* Slightly before the start of the picture, also for the first one */
++	if (offset > U32_MAX - SZ_4K)
++		offset = 0;
++
++	dev_dbg(core->dev, "VC-1 out %08x: slot %d type %u offset %08x size %ux%u\n",
++		reg, idx, type, offset, amvdec_read_dos(core, MREG_PIC_WIDTH),
++		amvdec_read_dos(core, MREG_PIC_HEIGHT));
++
++	if (reg & BUFFEROUT_INTERLACED)
++		field = (reg & BUFFEROUT_BFF) ? V4L2_FIELD_INTERLACED_BT :
++						V4L2_FIELD_INTERLACED_TB;
++
++	if (type == PIC_TYPE_I)
++		vc1->intra_seen = true;
++
++	/*
++	 * Pictures before the first I picture miss their references. Without
++	 * any input left, this is a picture from eos_sequence.
++	 */
++	if (sess->should_stop && !atomic_read(&sess->esparser_queued_bufs))
++		dev_dbg(core->dev, "VC-1 end of stream\n");
++	else if (vc1->intra_seen && vc1->slots[idx].vb2_idx != NO_VB2)
++		amvdec_dst_buf_done_idx(sess, idx, offset, field);
++	else
++		amvdec_drop_ts_offset(sess, offset);
++
++	/*
++	 * Pictures come in display order. Once an I or P picture is output, the
++	 * one before it is not a reference anymore.
++	 */
++	mutex_lock(&vc1->lock);
++	if (type == PIC_TYPE_B) {
++		set_bit(idx, &vc1->pending);
++	} else {
++		if (vc1->last_anchor >= 0 && vc1->last_anchor != idx)
++			set_bit(vc1->last_anchor, &vc1->pending);
++		vc1->last_anchor = idx;
++	}
++	mutex_unlock(&vc1->lock);
++
++	amvdec_write_dos(core, MREG_BUFFEROUT, 0);
++	codec_vc1_refill(sess);
++
++	return IRQ_HANDLED;
++}
++
++static irqreturn_t codec_vc1_isr(struct amvdec_session *sess)
++{
++	return IRQ_WAKE_THREAD;
++}
++
++struct amvdec_codec_ops codec_vc1_ops = {
++	.start = codec_vc1_start,
++	.stop = codec_vc1_stop,
++	.isr = codec_vc1_isr,
++	.threaded_isr = codec_vc1_threaded_isr,
++	.resume = codec_vc1_resume,
++	.refill = codec_vc1_refill,
++	.starts_firmware = true,
++	.eos_sequence = codec_vc1_eos_sequence,
++};
+--- /dev/null
++++ b/drivers/staging/media/meson/vdec/codec_vc1.h
+@@ -0,0 +1,11 @@
++/* SPDX-License-Identifier: GPL-2.0+ */
++#ifndef __MESON_VDEC_CODEC_VC1_H_
++#define __MESON_VDEC_CODEC_VC1_H_
++
++#include "vdec.h"
++
++extern struct amvdec_codec_ops codec_vc1_ops;
++
++int codec_vc1_check_input(struct amvdec_session *sess, const u8 *data, u32 len);
++
++#endif
+--- a/drivers/staging/media/meson/vdec/esparser.c
++++ b/drivers/staging/media/meson/vdec/esparser.c
+@@ -16,6 +16,7 @@
+ #include <media/videobuf2-dma-contig.h>
+ #include <media/v4l2-mem2mem.h>
+ 
++#include "codec_vc1.h"
+ #include "dos_regs.h"
+ #include "esparser.h"
+ #include "vdec_helpers.h"
+@@ -355,6 +356,20 @@ esparser_queue(struct amvdec_session *se
+ 		sess->headers_queued = 1;
+ 	}
+ 
++	if (sess->fmt_out->pixfmt == V4L2_PIX_FMT_VC1_ANNEX_G) {
++		ret = codec_vc1_check_input(sess, vb2_plane_vaddr(vb, 0),
++					    payload_size);
++		if (ret == -EAGAIN)
++			return ret;
++		if (ret) {
++			v4l2_m2m_src_buf_remove_by_buf(sess->m2m_ctx, vbuf);
++			vbuf->field = V4L2_FIELD_NONE;
++			vbuf->sequence = sess->sequence_out++;
++			v4l2_m2m_buf_done(vbuf, VB2_BUF_STATE_DONE);
++			return 0;
++		}
++	}
++
+ 	/*
+ 	 * When max ref frame is held by VP9, this should be -= 3 to prevent a
+ 	 * shortage of CAPTURE buffers on the decoder side.
+--- a/drivers/staging/media/meson/vdec/Makefile
++++ b/drivers/staging/media/meson/vdec/Makefile
+@@ -3,6 +3,6 @@
+ 
+ meson-vdec-objs = esparser.o vdec.o vdec_helpers.o vdec_platform.o
+ meson-vdec-objs += vdec_1.o vdec_hevc.o
+-meson-vdec-objs += codec_mpeg12.o codec_h264.o codec_hevc_common.o codec_vp9.o codec_hevc.o
++meson-vdec-objs += codec_mpeg12.o codec_vc1.o codec_h264.o codec_hevc_common.o codec_vp9.o codec_hevc.o
+ 
+ obj-$(CONFIG_VIDEO_MESON_VDEC) += meson-vdec.o
+--- a/drivers/staging/media/meson/vdec/vdec_1.c
++++ b/drivers/staging/media/meson/vdec/vdec_1.c
+@@ -249,6 +249,9 @@ static int vdec_1_start(struct amvdec_se
+ 	else
+ 		amvdec_clear_dos_bits(core, MDEC_PIC_DC_CTRL, BIT(17));
+ 
++	if (codec_ops->starts_firmware)
++		return 0;
++
+ 	/* Enable firmware processor */
+ 	amvdec_write_dos(core, MPSR, 1);
+ 	/* Let the firmware settle */
+--- a/drivers/staging/media/meson/vdec/vdec.c
++++ b/drivers/staging/media/meson/vdec/vdec.c
+@@ -6,6 +6,7 @@
+ 
+ #include <linux/of.h>
+ #include <linux/clk.h>
++#include <linux/firmware.h>
+ #include <linux/io.h>
+ #include <linux/module.h>
+ #include <linux/platform_device.h>
+@@ -52,7 +53,8 @@ static int vdec_codec_needs_recycle(stru
+ {
+ 	struct amvdec_codec_ops *codec_ops = sess->fmt_out->codec_ops;
+ 
+-	return codec_ops->can_recycle && codec_ops->recycle;
++	return codec_ops->refill ||
++	       (codec_ops->can_recycle && codec_ops->recycle);
+ }
+ 
+ /* Firmware index of a buffer, or -1 if it was not set up for the firmware */
+@@ -75,6 +77,12 @@ static int vdec_recycle_thread(void *dat
+ 	struct amvdec_buffer *tmp, *n;
+ 
+ 	while (!kthread_should_stop()) {
++		if (codec_ops->refill) {
++			codec_ops->refill(sess);
++			usleep_range(5000, 10000);
++			continue;
++		}
++
+ 		mutex_lock(&sess->bufs_recycle_lock);
+ 		list_for_each_entry_safe(tmp, n, &sess->bufs_recycle, list) {
+ 			u32 vb2_idx = tmp->vb->index;
+@@ -365,7 +373,8 @@ static void vdec_vb2_buf_queue(struct vb
+ 
+ 	if (sess->streamon_cap &&
+ 	    vb->type == V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE &&
+-	    vdec_codec_needs_recycle(sess))
++	    vdec_codec_needs_recycle(sess) &&
++	    !sess->fmt_out->codec_ops->refill)
+ 		vdec_queue_recycle(sess, vb);
+ 
+ 	amvdec_queue_input(sess);
+@@ -722,7 +731,7 @@ static int vdec_try_fmt(struct file *fil
+ {
+ 	struct amvdec_session *sess = file_to_amvdec_session(file);
+ 
+-	vdec_try_fmt_common(sess, sess->core->platform->num_formats, f);
++	vdec_try_fmt_common(sess, sess->num_formats, f);
+ 
+ 	return 0;
+ }
+@@ -751,7 +760,7 @@ static int vdec_g_fmt(struct file *file,
+ 		pixmp->height = sess->height;
+ 	}
+ 
+-	vdec_try_fmt_common(sess, sess->core->platform->num_formats, f);
++	vdec_try_fmt_common(sess, sess->num_formats, f);
+ 
+ 	return 0;
+ }
+@@ -760,7 +769,7 @@ static int vdec_s_fmt(struct file *file,
+ {
+ 	struct amvdec_session *sess = file_to_amvdec_session(file);
+ 	struct v4l2_pix_format_mplane *pixmp = &f->fmt.pix_mp;
+-	u32 num_formats = sess->core->platform->num_formats;
++	u32 num_formats = sess->num_formats;
+ 	const struct amvdec_format *fmt_out;
+ 	struct v4l2_pix_format_mplane orig_pixmp;
+ 	struct v4l2_format format;
+@@ -826,7 +835,7 @@ static int vdec_enum_fmt(struct file *fi
+ 	memset(f->reserved, 0, sizeof(f->reserved));
+ 
+ 	if (f->type == V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE) {
+-		if (f->index >= platform->num_formats)
++		if (f->index >= sess->num_formats)
+ 			return -EINVAL;
+ 
+ 		fmt_out = &platform->formats[f->index];
+@@ -851,7 +860,7 @@ static int vdec_enum_framesizes(struct f
+ 	struct amvdec_session *sess = file_to_amvdec_session(file);
+ 	const struct amvdec_format *formats = sess->core->platform->formats;
+ 	const struct amvdec_format *fmt;
+-	u32 num_formats = sess->core->platform->num_formats;
++	u32 num_formats = sess->num_formats;
+ 
+ 	fmt = find_format(formats, num_formats, fsize->pixel_format);
+ 	if (!fmt || fsize->index)
+@@ -1070,6 +1079,24 @@ static int vdec_init_ctrls(struct amvdec
+ 	return 0;
+ }
+ 
++/* Without its firmware, userspace has to decode the format itself */
++static u32 vdec_usable_formats(struct amvdec_core *core)
++{
++	const struct vdec_platform *platform = core->platform;
++	u32 num = platform->num_formats;
++	const struct amvdec_format *last = &platform->formats[num - 1];
++	const struct firmware *fw;
++
++	if (!last->optional_firmware)
++		return num;
++
++	if (firmware_request_nowarn(&fw, last->firmware_path, core->dev_dec))
++		return num - 1;
++
++	release_firmware(fw);
++	return num;
++}
++
+ static int vdec_open(struct file *file)
+ {
+ 	struct amvdec_core *core = video_drvdata(file);
+@@ -1083,6 +1110,7 @@ static int vdec_open(struct file *file)
+ 		return -ENOMEM;
+ 
+ 	sess->core = core;
++	sess->num_formats = vdec_usable_formats(core);
+ 
+ 	sess->m2m_dev = v4l2_m2m_init(&vdec_m2m_ops);
+ 	if (IS_ERR(sess->m2m_dev)) {
+--- a/drivers/staging/media/meson/vdec/vdec.h
++++ b/drivers/staging/media/meson/vdec/vdec.h
+@@ -127,12 +127,15 @@ struct amvdec_ops {
+  *		 a dst buffer
+  * @recycle: optional call to tell the codec to recycle a dst buffer. Must go
+  *	     in pair with @can_recycle
++ * @refill: optional call to give free dst buffers to the firmware, used instead
++ *	    of @can_recycle and @recycle. Runs all the time in its own thread
+  * @drain: optional call if the codec has a custom way of draining
+  * @resume: optional call to resume after a resolution change
+  * @eos_sequence: optional call to get an end sequence to send to esparser
+  *		  for flush, before @drain if the codec has both.
+  * @isr: mandatory call when the ISR triggers
+  * @threaded_isr: mandatory call for the threaded ISR
++ * @starts_firmware: the codec starts the firmware itself, in @resume
+  */
+ struct amvdec_codec_ops {
+ 	int (*start)(struct amvdec_session *sess);
+@@ -142,11 +145,13 @@ struct amvdec_codec_ops {
+ 	int (*num_pending_bufs)(struct amvdec_session *sess);
+ 	int (*can_recycle)(struct amvdec_core *core);
+ 	void (*recycle)(struct amvdec_core *core, u32 buf_idx);
++	void (*refill)(struct amvdec_session *sess);
+ 	void (*drain)(struct amvdec_session *sess);
+ 	void (*resume)(struct amvdec_session *sess);
+ 	const u8 * (*eos_sequence)(u32 *len);
+ 	irqreturn_t (*isr)(struct amvdec_session *sess);
+ 	irqreturn_t (*threaded_isr)(struct amvdec_session *sess);
++	bool starts_firmware;
+ };
+ 
+ /**
+@@ -161,6 +166,8 @@ struct amvdec_codec_ops {
+  * @vdec_ops: the VDEC operations that support this format
+  * @codec_ops: the codec operations that support this format
+  * @firmware_path: Path to the firmware that supports this format
++ * @optional_firmware: the firmware is not in linux-firmware. Only offer this
++ *		       format if the file exists. Has to be the last format
+  * @pixfmts_cap: list of CAPTURE pixel formats available with pixfmt
+  */
+ struct amvdec_format {
+@@ -175,6 +182,7 @@ struct amvdec_format {
+ 	struct amvdec_codec_ops *codec_ops;
+ 
+ 	char *firmware_path;
++	bool optional_firmware;
+ 	u32 pixfmts_cap[4];
+ };
+ 
+@@ -196,6 +204,7 @@ enum amvdec_status {
+  * @ctrl_min_buf_capture: V4L2 control V4L2_CID_MIN_BUFFERS_FOR_CAPTURE
+  * @lock: cap & out queues lock
+  * @fmt_out: vdec pixel format for the OUTPUT queue
++ * @num_formats: number of formats that can be used for the OUTPUT queue
+  * @pixfmt_cap: V4L2 pixel format for the CAPTURE queue
+  * @src_buffer_size: size in bytes of the OUTPUT buffers' only plane
+  * @width: current picture width
+@@ -234,7 +243,7 @@ enum amvdec_status {
+  * @wrap_count: number of times the vififo wrapped around
+  * @fw_idx_to_vb2_idx: firmware buffer index to vb2 buffer index
+  * @signal_src_change: CAPTURE still waits for buffers at a source change
+- * @headers_queued: whether the first HEVC headers were sent to the decoder
++ * @headers_queued: whether the first HEVC or VC-1 headers were sent to the decoder
+  * @num_fw_bufs: number of buffers the firmware knows about
+  * @fw_bufs: bitmap of the vb2 buffers the firmware may write to
+  * @status: current decoding status
+@@ -251,6 +260,7 @@ struct amvdec_session {
+ 	struct mutex lock;
+ 
+ 	const struct amvdec_format *fmt_out;
++	u32 num_formats;
+ 	u32 pixfmt_cap;
+ 	u32 src_buffer_size;
+ 
+--- a/drivers/staging/media/meson/vdec/vdec_platform.c
++++ b/drivers/staging/media/meson/vdec/vdec_platform.c
+@@ -9,6 +9,7 @@
+ 
+ #include "vdec_1.h"
+ #include "vdec_hevc.h"
++#include "codec_vc1.h"
+ #include "codec_mpeg12.h"
+ #include "codec_h264.h"
+ #include "codec_hevc.h"
+@@ -79,6 +80,19 @@ static const struct amvdec_format vdec_f
+ 		.pixfmts_cap = { V4L2_PIX_FMT_NV12M, 0 },
+ 		.flags = V4L2_FMT_FLAG_COMPRESSED |
+ 			 V4L2_FMT_FLAG_DYN_RESOLUTION,
++	}, {
++		.pixfmt = V4L2_PIX_FMT_VC1_ANNEX_G,
++		.min_buffers = 8,
++		.max_buffers = 24,
++		.max_width = 1920,
++		.max_height = 1088,
++		.vdec_ops = &vdec_1_ops,
++		.codec_ops = &codec_vc1_ops,
++		.firmware_path = "meson/vdec/gxl_vc1.bin",
++		.optional_firmware = true,
++		.pixfmts_cap = { V4L2_PIX_FMT_NV12M, 0 },
++		.flags = V4L2_FMT_FLAG_COMPRESSED |
++			 V4L2_FMT_FLAG_DYN_RESOLUTION,
+ 	},
+ };
+ 
+@@ -257,6 +271,7 @@ MODULE_FIRMWARE("meson/vdec/g12a_vp9.bin
+ MODULE_FIRMWARE("meson/vdec/gxbb_h264.bin");
+ MODULE_FIRMWARE("meson/vdec/gxl_h264.bin");
+ MODULE_FIRMWARE("meson/vdec/gxl_mpeg12.bin");
++MODULE_FIRMWARE("meson/vdec/gxl_vc1.bin");
+ MODULE_FIRMWARE("meson/vdec/gxl_vp9.bin");
+ MODULE_FIRMWARE("meson/vdec/gxm_h264.bin");
+ MODULE_FIRMWARE("meson/vdec/sm1_vp9_mmu.bin");

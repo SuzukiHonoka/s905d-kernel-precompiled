@@ -20,6 +20,8 @@
 
 从 5.15.189 开始，本内核已支持 VP9、H.264/H.265 视频解码，支持桌面环境使用，感谢相关 patch 的贡献者们。
 
+7.3.11 起还支持 VC-1（Advanced Profile，1080p，常见于早期蓝光）硬件解码，但需要自行准备 Amlogic 固件 `/lib/firmware/meson/vdec/gxl_vc1.bin`（本仓库及 linux-firmware 均不包含）；没有该文件时仍由 CPU 解码。
+
 ## Linux Kernel 跨版本的安装注意事项
 
 - 由于跨版本内核发行版包含了许多变更，需要 **更换 DTB** 才能正常启动、使用硬件等。  
